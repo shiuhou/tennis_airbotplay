@@ -10,6 +10,15 @@ AIRBOT Play 六軸固定底座仿真，支援裸臂與固定球拍工具。包�
 
 需要 Linux、NVIDIA GPU 驅動、Docker、NVIDIA Container Toolkit 和本機的固定映像。此工程使用既有的 Isaac Lab 2.1.0／Isaac Sim 4.5 映像。啟動時由手臂 URDF 產生本地 USD。首次轉換可能需要 NVIDIA Kit extension registry。第一次錄影會建立 RTX 著色器快取。
 
+執行環境發布於 [GitHub Container Registry](https://github.com/users/shiuhou/packages/container/package/airbot-isaac)，可直接下載，不必傳送 tar：
+
+```bash
+docker login ghcr.io -u YOUR_GITHUB_USERNAME
+docker pull ghcr.io/shiuhou/airbot-isaac:isaaclab-2.1.0
+```
+
+映像目前為私有；帳號須先取得此 package 的 Read 權限。`docker login` 的密碼欄輸入具有 `read:packages` 權限的 GitHub personal access token（classic），不是 GitHub 帳號密碼。組員對程式碼倉庫的讀取權限不自動等於對個人名下 package 的權限。下載後用下列固定 ID 核對，再從本倉庫啟動：
+
 ```bash
 docker image inspect sha256:9c5b00fb775c65913f78f22eadb56912853c1f9f1c38828e53fb99369e29c49e
 ./run.sh --headless --mode state
