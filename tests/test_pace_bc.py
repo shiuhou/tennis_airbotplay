@@ -15,6 +15,8 @@ from torch import nn
 from airbot_tt.pace_bc import (
     bc_source_hashes, fit_actor, load_actor_initialization, recipe,
     trajectory_balanced_loss, validate_initialization,
+    validate_research_initialization, load_research_actor,
+    validate_m74_actor_transfer, load_m74_actor,
 )
 
 
@@ -388,6 +390,225 @@ class InitializationArtifactTests(unittest.TestCase):
                     self.assert_rejected_without_mutation()
                 finally:
                     path.write_bytes(before)
+
+
+class ResearchInitializationTests(unittest.TestCase):
+    """Exercise the real, immutable candidate2 transfer without any simulation."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.root = Path(__file__).resolve().parents[1]
+        cls.directory = cls.root / '.agents/runs/foundation/m7/deepmind_five/refinement/candidate_2'
+        cls.manifest = json.loads((cls.directory / 'initialization.json').read_text())
+        cls.bank_sha = cls.manifest['serve_bank_sha256']
+        cls.provenance = validate_research_initialization(cls.directory, cls.bank_sha)
+        spec = importlib.util.spec_from_file_location('research_bc_runner', cls.root / 'scripts/train_pace.py')
+        runner = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(runner)
+        cls.actor_critic, _ = runner.original_ppo()
+        cls.previous_threads = torch.get_num_threads()
+        torch.set_num_threads(1)
+
+    @classmethod
+    def tearDownClass(cls):
+        torch.set_num_threads(cls.previous_threads)
+
+    def policy(self, seed=7101):
+        torch.manual_seed(seed)
+        cfg = self.manifest['cfg']['ppo']
+        return self.actor_critic(115, 200, 6, actor_hidden_dims=cfg['hidden'],
+                                 critic_hidden_dims=cfg['hidden'], activation='elu', init_noise_std=cfg['init_std'])
+
+    def test_historical_three_seed_artifacts_load_only_actor_and_preserve_rng(self):
+        self.assertEqual([self.provenance['actors'][str(s)]['contacts'] for s in (7101, 7102, 7103)], [3, 4, 3])
+        self.assertEqual(self.provenance['historical_cfg'], self.manifest['cfg'])
+        self.assertTrue(self.provenance['historical_source_mappings'])
+        for seed in (7101, 7102, 7103):
+            with self.subTest(seed=seed):
+                policy = self.policy(seed)
+                before, rng = snapshot(policy), torch.get_rng_state().clone()
+                result = load_research_actor(policy, self.directory, seed, self.provenance)
+                actor = torch.load(self.directory / f'actor_{seed}.pt', weights_only=True)['actor']
+                self.assertTrue(result['critic_unchanged'] and result['std_unchanged'])
+                self.assertTrue(torch.equal(rng, torch.get_rng_state()))
+                for name, value in policy.state_dict().items():
+                    expected = actor[name.removeprefix('actor.')] if name.startswith('actor.') else before[name]
+                    self.assertTrue(torch.equal(value, expected), name)
+
+    def test_wrong_bank_or_modified_evidence_is_rejected(self):
+        with self.assertRaises(ValueError):
+            validate_research_initialization(self.directory, '0' * 64)
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / 'verification.json'
+            evidence = json.loads(Path(self.provenance['historical_verification']['path']).read_text())
+            evidence['bank_replay']['per_seed_hit_legal_target']['candidate2_bc'][0][0] = 5
+            path.write_text(json.dumps(evidence))
+            with self.assertRaisesRegex(ValueError, 'verification changed'):
+                validate_research_initialization(self.directory, self.bank_sha, path)
+
+    def test_wrong_seed_modified_provenance_or_prechanged_std_cannot_mutate_actor(self):
+        for kind in ('seed', 'provenance', 'std'):
+            with self.subTest(kind=kind):
+                policy = self.policy()
+                provenance = json.loads(json.dumps(self.provenance))
+                seed = 7102 if kind == 'seed' else 7101
+                if kind == 'provenance':
+                    provenance['actors']['7101']['sha256'] = '0' * 64
+                if kind == 'std':
+                    with torch.no_grad():
+                        policy.std.fill_(.1)
+                before = snapshot(policy)
+                with self.assertRaises(ValueError):
+                    load_research_actor(policy, self.directory, seed, provenance)
+                self.assertTrue(all(torch.equal(value, before[name]) for name, value in policy.state_dict().items()))
+
+
+class M74ActorTransferTests(unittest.TestCase):
+    """Small real-artifact transfer checks; no replay or training claims."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.root = Path(__file__).resolve().parents[1]
+        cls.spec = json.loads((cls.root / 'configs/pace_return_synthetic.json').read_text())['actor_initialization']
+        cls.provenance = validate_m74_actor_transfer(cls.spec)
+        spec = importlib.util.spec_from_file_location('m74_transfer_runner', cls.root / 'scripts/train_pace.py')
+        runner = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(runner)
+        cls.actor_critic, _ = runner.original_ppo()
+        cls.previous_threads = torch.get_num_threads()
+        torch.set_num_threads(1)
+
+    @classmethod
+    def tearDownClass(cls):
+        torch.set_num_threads(cls.previous_threads)
+
+    def policy(self, seed=7101):
+        torch.manual_seed(seed)
+        return self.actor_critic(115, 200, 6, actor_hidden_dims=[512, 512, 128],
+                                 critic_hidden_dims=[512, 512, 128], activation='elu', init_noise_std=.3)
+
+    def test_all_three_real_actors_preserve_fresh_critic_std_and_rng(self):
+        self.assertEqual([self.provenance['historical_evaluations'][str(s)]['outcomes']['legal_return']
+                          for s in (7101, 7102, 7103)], [16, 2, 16])
+        for seed in (7101, 7102, 7103):
+            policy = self.policy(seed)
+            before, rng = snapshot(policy), torch.get_rng_state().clone()
+            result = load_m74_actor(policy, self.spec, seed, self.provenance)
+            saved = torch.load(self.provenance['checkpoints'][str(seed)]['path'], map_location='cpu', weights_only=False)['policy']
+            self.assertTrue(result['actor_only'] and result['critic_unchanged'] and result['std_unchanged'])
+            self.assertTrue(torch.equal(rng, torch.get_rng_state()))
+            for name, value in policy.state_dict().items():
+                self.assertTrue(torch.equal(value, saved[name] if name.startswith('actor.') else before[name]), name)
+
+    def test_changed_identity_or_protected_source_is_rejected(self):
+        from airbot_tt.pace_bc import sha256
+        for key in ('protocol', 'integration_verification', 'combined', 'policy_sha256'):
+            spec = json.loads(json.dumps(self.spec))
+            spec[key]['7103' if key == 'policy_sha256' else 'sha256'] = '0' * 64
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                validate_m74_actor_transfer(spec)
+        def changed(path):
+            return '0' * 64 if Path(path) == self.root / 'configs/ball.json' else sha256(path)
+        with patch('airbot_tt.pace_bc.sha256', side_effect=changed), self.assertRaisesRegex(ValueError, 'protected source'):
+            validate_m74_actor_transfer(self.spec)
+
+    def test_invalid_provenance_checkpoint_or_architecture_cannot_mutate_policy(self):
+        for kind in ('provenance', 'seed', 'checkpoint', 'architecture'):
+            with self.subTest(kind=kind):
+                policy = SmallPolicy() if kind == 'architecture' else self.policy()
+                provenance = json.loads(json.dumps(self.provenance))
+                if kind == 'provenance':
+                    provenance['historical_cfg']['ppo']['steps'] = 1
+                before = snapshot(policy)
+                if kind == 'checkpoint':
+                    saved = torch.load(self.provenance['checkpoints']['7101']['path'], map_location='cpu', weights_only=False)
+                    saved['policy']['actor.0.weight'][0, 0] = float('nan')
+                    with patch('airbot_tt.pace_bc.torch.load', return_value=saved), self.assertRaises(ValueError):
+                        load_m74_actor(policy, self.spec, 7101, provenance)
+                else:
+                    with self.assertRaises(ValueError):
+                        load_m74_actor(policy, self.spec, 9999 if kind == 'seed' else 7101, provenance)
+                self.assertTrue(all(torch.equal(value, before[name]) for name, value in policy.state_dict().items()))
+
+
+class DynamicServeBankTests(unittest.TestCase):
+    """Use the real audited states; these checks do not run a simulator."""
+
+    @classmethod
+    def setUpClass(cls):
+        from airbot_tt.config import ROOT
+        from airbot_tt.pace_serves import DynamicServeBank
+        cls.path = ROOT / '.agents/runs/foundation/m7/return_study/dynamic_course/manifest.json'
+        cls.slow = DynamicServeBank(cls.path, 'slow101')
+        cls.full = DynamicServeBank(cls.path, 'full201')
+
+    def test_real_train_cohort_stage_membership_and_sampling_mass(self):
+        slow, full = self.slow, self.full
+        self.assertEqual((slow.states.shape, full.states.shape), ((101, 6), (201, 6)))
+        self.assertEqual([len(c) for c in slow.cell_indices], [45, 8, 8, 40])
+        self.assertEqual([len(c) for c in full.cell_indices], [87, 15, 21, 78])
+        self.assertEqual(slow.sha256, full.sha256)
+        self.assertNotEqual(slow.stage_name, full.stage_name)
+        cutoff = full.manifest['selection']['original_train_speed_median_m_s']
+        self.assertEqual([r['id'] for r in slow.rows],
+                         [r['id'] for r in full.rows if r['initial_speed_m_s'] <= cutoff])
+        self.assertTrue(all(r['split'] == 'train' for r in full.rows))
+        foreign = set(full.manifest['source']['eligible_splits']['validation']['raw_ids'])
+        foreign.update(full.manifest['source']['eligible_splits']['test']['raw_ids'])
+        self.assertFalse(foreign.intersection(r['id'] for r in full.rows))
+        for bank in (slow, full):
+            self.assertFalse(bank.states.flags.writeable)
+            self.assertFalse(bank.weights.flags.writeable)
+            for cell in bank.cell_indices:
+                self.assertAlmostEqual(float(bank.weights[cell].sum()), .25)
+                np.testing.assert_array_equal(bank.weights[cell], np.full(len(cell), .25 / len(cell)))
+        self.assertGreater(slow.weights[slow.cell_indices[1][0]],
+                           slow.weights[slow.cell_indices[0][0]])
+
+    def test_modified_source_state_split_selection_or_weights_are_rejected(self):
+        from airbot_tt.pace_serves import DynamicServeBank
+        changes = (
+            lambda m: m['source']['input_sha256'].__setitem__('configs/deepmind_audit.json', '0' * 64),
+            lambda m: m['rows'][0]['state'].__setitem__(0, m['rows'][0]['state'][0] + .001),
+            lambda m: m['rows'][0].update(initial_speed_m_s=m['rows'][0]['initial_speed_m_s'] + 1e-6),
+            lambda m: m['rows'][0].update(split='validation'),
+            lambda m: m['rows'][0].update(id=m['source']['eligible_splits']['test']['raw_ids'][0]),
+            lambda m: m['rows'].pop(),
+            lambda m: m['selection'].update(original_train_speed_median_m_s=5.057),
+            lambda m: m['stages'][0]['cells'][0].update(cell_probability=.5),
+            lambda m: m['rows'][0]['sampling_probability'].update(full201=1 / 201),
+            lambda m: m['stages'][0]['evaluation'].update(denominator_per_policy=100),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'changed.json'
+            for index, change in enumerate(changes):
+                manifest = json.loads(self.path.read_text())
+                change(manifest)
+                path.write_text(json.dumps(manifest))
+                with self.subTest(change=index), self.assertRaises(ValueError):
+                    DynamicServeBank(path)
+        with self.assertRaises(ValueError):
+            DynamicServeBank(self.path, 'test')
+
+    def test_actual_draws_balance_cells_and_reproduce_independent_env_streams(self):
+        sampler = self.slow.make_cycles(3, 7101)
+        reference = self.slow.make_cycles(3, 7101)
+        observed = []
+        for tick in range(40):
+            for _ in range(tick % 4):
+                sampler.next(0)
+            sampler.next(2)
+            observed.append(sampler.next(1))
+        self.assertEqual(observed, [reference.next(1) for _ in range(40)])
+        sampler.reseed(7101)
+        self.assertEqual(observed, [sampler.next(1) for _ in range(40)])
+        draws = [sampler.next(0) for _ in range(4096)]
+        self.assertEqual(set(draws), set(range(101)))
+        counts = [sum(index in cell for index in draws) for cell in self.slow.cell_indices]
+        for count in counts:
+            self.assertLess(abs(count / len(draws) - .25), .04)
+        with self.assertRaises(IndexError):
+            sampler.next(3)
 
 
 if __name__ == '__main__':

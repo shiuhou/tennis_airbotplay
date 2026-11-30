@@ -80,17 +80,11 @@ class _MotionCapture:
         return result
 
 
-def evaluate_bank(env, policy, capture=False):
-    """Score each canonical row once, using deterministic policy.act_inference.
-
-    The caller owns policy/RNG isolation. This helper neither samples actor
-    actions nor updates weights. It replaces env.physics_step only while needed.
-    """
-    if env.serve_bank is None or env.n < len(env.serve_bank.rows):
-        raise ValueError('Five-serve evaluation requires a fixed bank and at least five environments')
-    count = len(env.serve_bank.rows)
+def _evaluate_bank_batch(env, policy, selected_indices, capture):
+    """Keep the first episode in each assigned slot, including slow failures."""
+    count = len(selected_indices)
     indices = np.zeros(env.n, dtype=np.int64)
-    indices[:count] = np.arange(count)
+    indices[:count] = selected_indices
     env.reset(env.ids, bank_indices=indices)
     np.testing.assert_allclose(env.state().cpu().numpy(), env.serve_bank.states[indices], atol=2e-6, rtol=0)
     assert not env.ball.data.root_ang_vel_w.any()
@@ -117,7 +111,8 @@ def evaluate_bank(env, policy, capture=False):
         env.physics_step = original_step
         env.prediction_collect = collecting
     rows = []
-    for i, source in enumerate(env.serve_bank.rows):
+    for i, source_index in enumerate(selected_indices):
+        source = env.serve_bank.rows[source_index]
         row = dict(selected[i])
         assert row['raw_id'] == source['id']
         np.testing.assert_array_equal(row['initial_state'], source['state'])
@@ -126,14 +121,34 @@ def evaluate_bank(env, policy, capture=False):
             row['motion'] = recorder.rows[i]
             row['measured_post_hit_landing_xy_m'] = None if row['motion']['landing'] is None else row['motion']['landing']['ball'][:2]
         rows.append(row)
+    return rows
+
+
+def evaluate_bank(env, policy, capture=False):
+    """Score every declared row once; training sampling weights do not apply.
+
+    The caller owns policy/RNG isolation. This helper neither samples Actor
+    actions nor updates weights. Padding and automatic replacement episodes are
+    excluded by their assigned slot, never by outcome or completion speed.
+    """
+    if env.serve_bank is None or env.n < 1:
+        raise ValueError('Evaluation requires a serve bank and positive environment count')
+    count = len(env.serve_bank.rows)
+    rows = []
+    for start in range(0, count, env.n):
+        selected = list(range(start, min(start + env.n, count)))
+        rows.extend(_evaluate_bank_batch(env, policy, selected, capture))
+    if len(rows) != count or [r['raw_id'] for r in rows] != [r['id'] for r in env.serve_bank.rows]:
+        raise RuntimeError('Bank evaluation changed the complete declared denominator/order')
     return dict(event_rules=env.events.rules, total=count,
         serve_bank_sha256=env.serve_bank.sha256,
-        scope='Five inspected training states, deterministic actor means; not heldout/generalization',
+        scope=('Five inspected training states, deterministic actor means; not heldout/generalization'
+               if count == 5 else 'Declared training curriculum, one episode per raw ID; not final testing'),
         hit_rate=sum(r['hit'] for r in rows) / count,
         legal_return_rate=sum(r['outcome'] == 'legal_return' for r in rows) / count,
         target_success_rate=sum(r['target_success'] for r in rows) / count,
         outcomes=dict(Counter(r['outcome'] for r in rows)), episodes=rows,
-        padded_environments_excluded=env.n-count, physics_capture=capture)
+        padded_environments_excluded=(-count) % env.n, physics_capture=capture)
 
 
 def verify(device='cuda:0', num_envs=16, manifest=None):

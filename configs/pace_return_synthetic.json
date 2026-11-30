@@ -1,0 +1,71 @@
+{
+  "schema": "airbot-return-study-v1",
+  "variant": "half-table-return-synthetic-v1",
+  "scope": "Preserve and improve existing legal returns, especially seed 7102, on the inspected Z2.3 synthetic development distribution; not final M8 evaluation or a reward-only causal comparison",
+  "serve_bank": null,
+  "synthetic_serve": {
+    "z_m": 2.3,
+    "y_half_range_m": 0.015
+  },
+  "actor_initialization": {
+    "schema": "airbot-m74-a-actor-transfer-v1",
+    "directory": ".agents/runs/foundation/m7/m74/ab",
+    "protocol": {
+      "path": ".agents/runs/foundation/m7/m74/ab/protocol.json",
+      "sha256": "f753a1ba6f04fc3aa9201f41c2fa111cf1c1666e5837763face6bfbfcceb5b6d"
+    },
+    "integration_verification": {
+      "path": ".agents/runs/foundation/m7/e_integration/verification.json",
+      "sha256": "e089164f940eee8b2156bc4a661d91983c06abb0ac75b45e950614d0b1162469"
+    },
+    "combined": {
+      "path": ".agents/runs/foundation/m7/e_integration/gates/combined.json",
+      "sha256": "7e649dc55f9665b9a3a1fa0422d56458f9678f7578717b3e13fcc242113a68fb"
+    },
+    "policy_sha256": {
+      "7101": "058e3a748ed5683be511a869f4337d33323ec967e210f0829fd9ec30fdd8ec6d",
+      "7102": "05db2c8d6f9b567d3bc509c29125ae33349ec2e6cedb993cf5b3893b20c8e224",
+      "7103": "5d8546e731b2d30438cf0447b119c078723e9a68e21950bf1a50255055e7421e"
+    }
+  },
+  "seeds": [7101, 7102, 7103],
+  "num_envs": 16,
+  "iterations": 32,
+  "evaluation_interval": 8,
+  "evaluation": {
+    "seed": 7511,
+    "episodes": 32
+  },
+  "maximum_seconds_per_seed": 1800,
+  "checkpoint_selection": "last",
+  "resume_directory": null,
+  "return_quality": {
+    "schema": "half-table-return-v1",
+    "table_scale_m": 0.30,
+    "net_scale_m": 0.10,
+    "horizon_s": 2.0,
+    "weight": 1.0,
+    "legal_return": 5.0,
+    "unsafe": -2.0
+  },
+  "ppo": {
+    "steps": 96,
+    "epochs": 2,
+    "minibatches": 4,
+    "learning_rate": 0.00001,
+    "gamma": 0.998,
+    "lambda": 0.98,
+    "entropy": 0.0,
+    "clip": 0.2,
+    "init_std": 0.10,
+    "anchor_coef": 0.02,
+    "kl_stop": 0.01,
+    "kl_abort": 0.02
+  },
+  "critic_warmup": {
+    "steps": 96,
+    "epochs": 10,
+    "minibatches": 4,
+    "learning_rate": 0.0001
+  }
+}

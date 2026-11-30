@@ -1,6 +1,6 @@
 # 路線圖與研發紀錄
 
-日期採 `YYYY-MM-DD`（America/New_York）。「確認日期」表示已有結果可確認的日期，不代表工作起始日；未排定項目以「待定」標示。後續在本頁追加有實際結果的里程碑，記錄問題、處理方式與驗證，活動待辦仍由本地計畫管理。
+日期採 `YYYY-MM-DD`；歷史紀錄沿用America/New_York，2026-11-30起新增紀錄使用Asia/Shanghai並明示，不回寫歷史日期。「確認日期」表示已有結果可確認的日期，不代表工作起始日；未排定項目以「待定」標示。後續在本頁追加有實際結果的里程碑，記錄問題、處理方式與驗證，活動待辦仍由本地計畫管理。
 
 ## 階段進度
 
@@ -21,11 +21,14 @@
 | M6 物理引導與predictor | 2026-11-19 | PASS（離線／窄分布） | 官方MLP；128訓練／32驗證／64新held-out發球，2,341窗口3D RMSE11.6mm；教師P95 5.6mm／2.2ms，時序與checkpoint通過；尚無PPO或可動臂RL |
 | M7.1–M7.3 初始整合 | 2026-11-19 | PASS（限定工程鏈） | 16-env 生命週期／局部reset／terminal obs，48Hz動作與M5中央軌跡、官方PPO更新及checkpoint重載通過；不是已學會回球 |
 | M7 A／B 小試 | 2026-11-19 | 完成；INCONCLUSIVE | 各3 seeds×6,144 transitions；A碰拍100%／100%／0%，B全0%，兩組合法回球及目標命中全0%；正式五組未完成 |
+| M7 整半桌R研究變體 | 2026-11-30（Asia/Shanghai） | 批次完成；能力未達標；使用者已暫停 | 五球R最後三seed皆1/5碰拍、0合法；窄題目低噪聲32/32不代表動態能力。新101球基線三BC合法全0，固定動作1/101；完整負結果見回球研究筆記 |
 | Gemini 335L相機工具 | 2026-11-19 | PASS（離線工具）；實機NOT_RUN | 採集／出廠參數、ChArUco內參、串流外參、相機↔板姿態、彩深平面及深度距離檢查；9項離線測試與PDF70角點核對通過。SDK未偵測到裝置，不含手眼 |
 | H0–H4 真機控制準備 | 2026-11-19 | 規劃；真機NOT_RUN | 官網版本／API核對完成；實機版本與拓撲未知，先主機盤點，再只讀、低速停止、幾何與時序驗證；獨立於M6–M9 |
 | 真機擊球驗證 | 待定 | NOT_RUN | 螺紋規格、公差與強度未獨立驗證；真機操作須另有授權 |
 
 ## 研發紀錄
+
+2026-11-30（Asia/Shanghai）：完成合法示範BC候選、250ms接管診斷及101顆不同來球的基線，程序PASS但自主合法能力未改善。BC三seed碰拍2/5、1/5、1/5，12250皆miss；接管6回合皆miss、0可用新資料。原BC2對slow101碰拍3/11/2、合法皆0；同一套12250固定動作碰拍5、合法1，全部404回合與四格分母保留，右側向外40球四策略皆0碰拍。新DynamicServeBank已接環境與評估，R訓練接合及動態課程訓練仍NOT_RUN。使用者隨後手動暫停Goal並指定交接文件；實讀無本任務訓練程序，未commit/push。細節與來源見[回球研究筆記](../../doc/notes/return_reward_ppo.md)，本次交接只讀核對與文件更新，未重跑驗證。
 
 2026-11-19：依使用者閱讀回饋，重寫M6筆記為從零理解的流程：M5與M6關係→資料→物理教師→predictor監督學習→獎勵→接口→結果與限制。程式／參數／負結果移至可展開細節，保留既有證據與圖；notes索引補寫作偏好。僅文件修改及連結檢查，未改程式、重跑實驗或開始M7。
 
@@ -362,3 +365,61 @@ E-final提示輸入覆蓋2399/2783=86.20194%、對教師RMSE9.525685mm，首次�
 本次使用者授權push，依發布偏好以個人倉庫main承接已合入的前次基線。發布範圍包括C／D與三種predictor接合、DeepMind可行性與固定五球研究、BC恢復／短PPO、工作空間診斷及相應研發筆記。BC初始化3/4/3、PPO後1/0/1且合法全0等負結果保留；新的任務導向獎勵與PPO配方仍屬設計討論，未實作或訓練。
 
 發布前重新核對既有整合驗證的527個輸入SHA全部一致，沿用67項CPU、七GPU工程關卡及已完成相容重播，不新增訓練或物理測試。改動檔的Python／JSON／Shell語法及Git差異檢查通過，17張新增代表圖均被文件引用。原始資料、模型、影片與本地PLAN維持runs／本地目錄，不納入Git；上游資產與原檔未改。本次目標為origin/main，團隊倉庫仍依成熟後同步的既有規則處理。
+
+### 2026-11-25：整半桌回球獎勵與PPO推薦設計完成
+
+由乾淨main／8b76dd7接續，先讀工程／SPEC／DESIGN／ROADMAP及PLAN最新交接，核對固定PACE六份相關來源SHA與現行reward／PPO資料流。既有BC3/4/3→短PPO1/0/1、332回合42碰拍／0合法／20arm_fault不改；補讀確認另有22unexpected_contact、三seed首輪無完成回合、BC首輪raw action限幅約10%–12%，不沿用從零PPO的低限幅結論。學習率與KL記錄支持「adaptive不是硬上限／early stop」，尚不足以斷定唯一退化原因。
+
+完成[推薦設計](../../doc/notes/return_reward_ppo.md)：實際合法+5、首次有效離拍的整半桌／網高不足品質至多+1、安全／非法終止−2，保留輕微平滑成本，先省獨立contact與新apex項；獨立選gamma=.998／lambda=.98，提出96步rollout、固定std=.10、Critic預熱、固定lr／KL停止及柔性BC保留。它是獨立候選，不改原A–E或SPEC驗收，不把全部配方的未來差異歸因單一參數。
+
+最少CPU離線計算只讀10份BC及96份既有combined離拍狀態；同一球力律／DOP853、0新PhysX回合、0訓練更新，exit0。指數尾部在10份BC僅.000694–.012517，據此改薦`1/(1+D)`，同狀態.120880–.185850；其他分布50合法樣本.990702–1，38份out最高.797624，模型引導仍不可冒充成功。106份可計算不等於新物理驗收或五球可合法的證明；BC量測分離與生產latch的速度定義差異保留。初次診斷腳本名inspect.py遮蔽標準庫、匯入階段exit1，改名後完成；沒有改物理／來源／依賴。計算入口及綁定輸入SHA的inspection.json留本地reward_design，筆記記完整公式／資料流／局限，無新圖或影片。
+
+來源及計算核對PASS（限讀取與數值）；新reward接合、Critic預熱、PPO變體與學習效用NOT_RUN。只需後續針對新事件／失敗鄰域、小批學習訊號與原五球合法可行性的必要確認，不重跑整套工程或盲掃參數。本輪只更新研究文件與本地計畫，沒有commit／push或真機操作。
+
+### 2026-11-30（Asia/Shanghai）：R實作完成，開始第一批有界訓練
+
+依新的長程授權，把[整半桌推薦設計](../../doc/notes/return_reward_ppo.md)接成`R / half-table-return-v1`。共用原離拍latch、物理與成功規則，新增無碰撞飛行品質與legal+5／unsafe−2事件分，保留115維Actor／200維Critic；本地PPO擴展實作固定std、Critic-only預熱、BC均值錨定與整批KL停止，上游原檔保持完整。候選2初始化使用有歷史來源鏈的Actor-only轉移及本次初始五球分類重播，不改舊receipt，不沿用舊來源PASS冒稱R已驗證。
+
+定向CPU檢查PASS，範圍為新獎勵／事件、PPO更新及來源轉移和相關回歸（合計32項）；沒有重跑Foundation、M5或整套GPU驗證。第一批由`pace-return`與`configs/pace_return.json`啟動，session31941，輸出`m7/return_study/batch_01/`。三seed各最多98,304 PPO transitions＋1,536預熱，合計最多299,520次訓練／預熱互動；每seed2,700秒在新rollout前檢查，固定最後checkpoint，每8次更新評五球，收尾重載再評。這些是本批預算，不是長程任務總額。
+
+啟動時訓練仍在進行，最終三seed能力與重載結果見下方完成紀錄。training完成回合率不計週期評估中斷的未完回合，只供診斷；五球評估保留全部失敗與固定分母，仍非最終驗收。當時通用`pace-eval`尚不支援R，R收尾使用既有bank evaluator；後續R只讀支援及配對結果見下方紀錄。詳細程式資料流、重跑入口、統計限制及後續研究判斷集中於同一研發筆記；PLAN維持唯一活動方向，沒有commit／push或真機操作。
+
+### 2026-11-30：有限拍面與動態回球搜尋完成，未取得合法見證
+
+在R首批訓練仍進行時，重用既有工作空間姿態與來球預測，於`tests/deepmind_audit.py`新增`forward-witness`。放開TCP中心接觸限制，先搜尋12250／9378的有限拍面接觸；依準備與收拍限制，逐步由最小範數qdot改為完整qdot，再開放擊球qdd，仍維持C2、原六軸範圍／速度／加速度及完整`PositionCommand`碰撞預檢。最後按實際訓練線索加入5255附近兩個種子，沒有重掃舊IK或全分布，也未修改生產控制、物理或成功規則。
+
+三個成功CPU程序exit0，合計26次局部優化、22條命令預檢接受，**0條預測可清網回球**，成功程序wall time266.27s。最佳12250理想Q=.4802，但網高低10.8cm；另從保存actions經原`PositionCommand`重算命令q／qd後，Q=.4753–.4780、網高仍不足。這不是PhysX速度／接觸驗證；沒有新增GPU重播或訓練。qdd首啟動的NumPy型別錯誤exit1已修，失敗wall time未量測；負結果、舊receipt及精確來源patch保留。16個既有審查函式AST不變，語法／diff與來源核對PASS；合法見證NOT_RUN，有限搜尋失敗不證明不可行。
+
+資料流、各家族結果、命令速度與理想速度的差別、最小重跑入口及本地證據見[同一回球研究筆記](../../doc/notes/return_reward_ppo.md#2026-11-30有限拍面與動態路徑搜尋尚無合法見證)。搜尋在此收斂；搜尋完成時三seed尚未全部結束，其後的整批結論與課程方向見下節，不把階段搜尋或報告當作長程目標完成。
+
+### 2026-11-30：R首批三seed工程PASS、效用FAIL，轉向合成課程候選
+
+`m7/return_study/batch_01/results.json`與正式`batch_01_report.json`確認三seed全部完成、process exit0。各seed按預定64次更新、固定最後checkpoint，碰拍由BC的3/5、4/5、3/5退化為1/5、1/5、1/5，初始與最後合法全0；最後15球的raw_id／hit／outcome在磁碟重載後一致。**工程PASS，首配方效用FAIL，否決直接延長相同配方**。總299,520次訓練／Critic預熱transitions，流程2,536.51s，約0.705 GPU占用小時，含內建評估但未含Kit啟動；評估互動不混入transition數。精確來源patch與SHA、全部負結果及限制見[首批結果筆記](../../doc/notes/return_reward_ppo.md#2026-11-30首批三seed完成配方效用fail)。本次同步只讀保存證據，沒有重跑仿真或驗證。
+
+保留R元件供有合法回球基礎的新候選使用；`configs/pace_return_synthetic.json`記錄`half-table-return-synthetic-v1`：已讀Z2.3／Y±.015m合成分布、既有M7.4 A三seed Actor，研究能力保留與改善，尤其7102。配置各32次rollout、固定最後模型及已讀7511開發評估；此處先記錄候選選擇，後續完整結果見下方合成完成紀錄。分布與初始化同時改變，不能當reward單因素對照，也不取代DeepMind負結果或最終M8驗收。長程工作繼續，PLAN由主線維護。
+
+
+### 2026-11-30：M7有界BC→PPO初始std對照（完成）
+
+從main/8b76dd7隔離實作並保留主線另一R研究，固定候選2 BC、三seed、五train球及A／原PPO，只把learnable初始std .3改.1。事前protocol凍結，150噪聲計分＋18432 PPO transitions精確完成；初始3/4/3逐球重現，最後及重載1/2/2（各5），原.3為1/0/1。較小噪聲碰拍6/7/8→16/11/9（各50），其中7102/12250/rep0有1次合法；PPO訓練333完成回合59hit／0legal，另46尾段含5hit。未保住BC確定性接觸，不能以平均reward改善稱任務PASS。
+
+工程執行與獨立核算PASS／exit0：35相關CPU預檢；同固定bytes的canonical-path CPU launcher補驗完整相鄰38項（重疊不相加）；184輸入SHA、全初值張量、各seed6144及Adam320步、所有pair／重載、分項收支與GAE核對。64接觸事件raw／normalized advantage皆正，小成本未抵消contact；首輪無事件已有非零GAE，新組KL及PPO裁切皆較大，因果仍未知。三次GPU啟動失敗均0計分／0更新、兩次CPU共享路徑問題保留，修正在本地啟動掛載／路徑，凍結研究來源及設定不變。沒有新圖／影片或額外重播。
+
+詳細方法、逐球矩陣、成本與限制見[研究筆記](../../doc/notes/bc_initial_std.md)。實作留`/home/dsa-cli/.codex/worktrees/bc-ppo-initial-std/airbot_tt`，主線只同步相關文件；本地證據`m7/initial_std/`。唯一下一工作包是reward／advantage／PPO更新造成的BC能力流失；本輪完成停止，未commit/push／真機或擴充預算。
+
+### 2026-11-30：R合成三seed完成，改善與退化並存
+
+`m7/return_study/synthetic_01/results.json`及各seed的最後／重載評估確認三seed皆完成32輪，工程PASS。同一runner從對應的歷史M7.4 A Actor起步，以verification→combined重播→checkpoint來源鏈核對轉移，只載Actor、保留新Critic／std／RNG；初始前16球再對歷史分類，沒有重寫舊receipt或改物理／控制。定向CPU檢查及來源資料流沿用[合成研究筆記](../../doc/notes/return_reward_ppo.md#2026-11-30合成候選三seed完成改善與退化並存)。
+
+初始合法32／3／32，最後及重載32／32／5（每seed32球），中央框0／32／0；全部96球的env／hit／outcome／target_success重載一致。7101保留能力、7102改善、7103退化，故三seed穩定性FAIL，不能稱總能力達標。7103最後27次wrong_bounce皆碰網；第24輪的31/32只保留作學習曲線，不事後取代預定第32輪最後模型。R沒有goal輸入或中央目標reward，M8仍未實作，7511亦為已讀開發資料。
+
+實際152,064次訓練／Critic預熱互動、1,978.07s，約0.549 GPU占用小時；兩批R累計451,584次、4,514.59s，約1.254小時。包含流程內評估時間、不含Kit啟動，評估互動與歷史預訓練不混入transition數；三seed完成回合708／751／741、中斷63／62／62均保留。7103最後八輪帶噪聲完成回合164/179合法，與最後均值策略5/32有落差，但權重／來球不同，單憑兩組統計尚無法歸因。後續固定模型配對見下節，不直接延長原配置；主Goal繼續。
+
+### 2026-11-30：R固定模型mean／sample配對完成，準備低噪聲續訓
+
+既有`pace-eval`新增R只讀分支及顯式`--pace-study-config`評估JSON。session44457、`mean_sample_probe/results.json`及正式報告PASS／exit0；固定7103第32輪模型與相同7511的32來球，mean合法5/32、sample（原std=.10、sampling seed8313）合法32/32，皆32次有效碰拍。初始球狀態相同、模型參數不變，未建立optimizer；PPO／predictor更新0，64個計分回合、32.09s另計評估成本。來源擴展與parent protocol／結果／checkpoint鏈保留，物理、事件及成功規則不改，沒有新增runner或整輪驗證。
+
+此結果確認這個checkpoint在已讀開發球上的均值／採樣落差，不把sample成功覆蓋原固定mean失敗，也不證明其他噪聲seed或三個training seeds均穩定。`configs/pace_return_lower_noise.json`正在接合：三seed各自續載最後Actor／Critic／原凍結參考，std降為.03，anchor由.02補償為.0018以保持相同raw action偏移懲罰；按新分布再預熱Critic，建立fresh PPO optimizer。續訓第一段已執行：7103六輪後5/32→32/32合法，KL=.020583按規則停該seed；下一7101初始比較因生命週期serve計數假失配退出1，未更新，7102未開始。正修復runner並接續其餘兩seed；整批尚未完成，M8仍NOT_RUN。結果、入口與候選理由集中於[同一筆記](../../doc/notes/return_reward_ppo.md#2026-11-30固定模型配對確認均值與採樣的落差)，未增加圖或獨立報告框架。
+
+
+2026-11-30更新：低噪聲續訓三seed最後/重載均32/32合法，但全部KL停損，且只限Z2.3/Y±.015窄題目。使用者明確指出球送到拍附近不能代表動態接球；此結果降回配方診斷，**不列M7能力PASS**，尚未實作的窄題目goal課程已撤下。下一主線回到位置/方向不同來球，評估看球調整相對固定動作的實際優勢。原五球BC7102/raw12250合法噪聲正例已採集並以保存動作重播PASS（10回合、22.84s、0訓練），是新的可用示範，非自主技能達標。細節與兩次runner比較錯誤/啟動失敗保留於[回球研究筆記](../../doc/notes/return_reward_ppo.md)。

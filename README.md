@@ -18,6 +18,15 @@ docker image inspect sha256:9c5b00fb775c65913f78f22eadb56912853c1f9f1c38828e53fb
 
 完整回歸需要主機的 Python 3、`ffprobe` 和 `ffmpeg`。
 
+組員取得 `airbot_isaac.tar` 後，先匯入同一份映像，再在本倉庫執行入口：
+
+```bash
+docker load -i airbot_isaac.tar
+docker image inspect sha256:9c5b00fb775c65913f78f22eadb56912853c1f9f1c38828e53fb99369e29c49e
+```
+
+此檔以 `docker save rm27-sim:isaac2.1-fixed` 匯出，包含 Isaac 執行環境；倉庫程式由 `run.sh` 掛載，不在映像內。組員仍需取得本 Git 倉庫、NVIDIA 驅動及 Container Toolkit。忽略的 `.agents/runs/` 訓練模型／資料與主機快取也不包含於映像或 Git；重現依賴這些資產的研究另需傳送對應資料。`handoff_to_chatgpt.md` 是暫停時的研究快照，其未提交描述是該時點狀態。
+
 ```bash
 ./verify.sh
 ```
@@ -323,3 +332,31 @@ DeepMind資料的[Dataset-to-AIRBOT可行性審查](doc/notes/deepmind_feasibili
 
 
 2026-11-24[自主修正BC與短PPO](doc/notes/deepmind_ppo.md#短ppo完成初始化已可用但原配方未保住碰拍)已完成：候選2三seed自主碰拍3/5、4/5、3/5且重載一致，通過初始化門檻。300次噪聲診斷後，各6144 transitions的PPO將最後碰拍降為1/5、0/5、1/5，合法回球全0。`tests/pace_bc_refine.py --launch --stage fit|noise`提供獨立研究入口；通過來源與三seed門檻的新版receipt可由原`--pace-actor-init`載入，PPO預設不改。完整命令、固定五train球限制、舊來源重算與全部失敗見筆記。`python scripts/plot_recovery_bc.py --refinement <ppo.json>`只讀重畫結果。
+
+2026-11-30（Asia/Shanghai）：[整半桌獎勵與PPO研究](doc/notes/return_reward_ppo.md)的五球首批已完成並重載，三seed最後皆1/5碰拍、合法全0，配方效用FAIL。獨立合成候選亦全部完成：7101最後及重載保留32/32合法，7102由3/32升至32/32、中央框32/32，7103卻由32/32降至5/32。工程PASS，三seed穩定性FAIL；固定最後模型，不事後挑中途較好結果。這是已讀窄分布的結果，M8三目標尚未實作；原五球失敗保留。
+
+R合成候選的入口如下，會真正啟動訓練；輸出目錄必須尚未存在。配置引用既有M7.4 A三seed最後Actor及其整合來源證據，缺少本地資產時會拒絕執行，不會自動下載或另造初始化：
+
+```bash
+./run.sh --mode pace-return --pace-study-config configs/pace_return_synthetic.json \
+  --pace-output .agents/runs/foundation/m7/return_study/new_synthetic_batch \
+  --device cuda:0 --headless \
+  --report .agents/runs/foundation/m7/return_study/new_synthetic_batch.json
+```
+
+[合成配置](configs/pace_return_synthetic.json)使用Z2.3／Y±.015m，每seed最多32×96×16=49,152次PPO互動，另計1,536次Critic預熱；每8次更新評已讀seed7511的32球，每seed1,800秒在新rollout前檢查，固定最後checkpoint並重載重評。它沿用R配方、只載舊A的Actor，`bc_mean_shift_std`在此指對歷史A參考的偏移。訓練未完而被評估重置的回合另記`interrupted_training_episodes`，不納入完成回合率；完整32球評估仍保留所有失敗。
+
+原[五球配置](configs/pace_return.json)保留供重建已否決候選，每seed98,304次PPO＋1,536次預熱。兩種題目都不代表最終驗收，synthetic也沒有goal輸入；資料流、來源與完整結果見[研發筆記](doc/notes/return_reward_ppo.md#2026-11-30合成候選三seed完成改善與退化並存)。合成批152,064次訓練／預熱互動、1,978.07s；兩批R累計451,584次、約1.254 GPU占用小時，不含Kit啟動及歷史預訓練。
+
+`pace-eval`現已支援R及顯式評估JSON。同一7103最後模型、相同32顆7511來球的配對為mean5/32合法、原std=.10採樣32/32，皆32次碰拍；64個計分回合、32.09s、零更新，PASS／exit0。這確認該模型的均值／採樣落差，並未把原mean失敗改判通過。重跑需既有本地模型與評估JSON，輸出目錄須尚未存在：
+
+```bash
+./run.sh --mode pace-eval \
+  --pace-checkpoints .agents/runs/foundation/m7/return_study/synthetic_01 \
+  --pace-study-config .agents/runs/foundation/m7/return_study/mean_sample_probe.json \
+  --pace-output .agents/runs/foundation/m7/return_study/new_mean_sample_probe \
+  --device cuda:0 --headless \
+  --report .agents/runs/foundation/m7/return_study/new_mean_sample_probe_report.json
+```
+
+評估JSON的schema為`airbot-return-evaluation-v1`，本次seeds=[7103]、modes=[mean,sample]、episodes=32、evaluation_seed=7511、sampling_std=.10、sampling_seed=8313；入口核對初始球狀態相同與policy參數不變，不建立optimizer。[低噪聲續訓配置](configs/pace_return_lower_noise.json)後續已完成三seed，最後／重載皆32/32合法，但全部因KL停損，且只限球集中在拍附近的窄題目，不能當動態接球能力。改測101顆位置／方向不同的來球，原BC2三seed合法皆0/101，同一套固定動作1/101；完整404回合、合法BC與接管失敗見同一研究筆記。使用者已於2026-11-30手動暫停長程Goal，無本任務訓練在跑；動態課程尚未訓練，M8未實作。詳細判斷與界線見[配對筆記](doc/notes/return_reward_ppo.md#2026-11-30固定模型配對確認均值與採樣的落差)。

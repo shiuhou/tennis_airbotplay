@@ -6,12 +6,69 @@ import tempfile
 import unittest
 import numpy as np
 import torch
-from airbot_tt.pace_guidance import apex_teacher, return_teacher, guidance_rewards, ReleaseLatch, settings
+from airbot_tt.pace_guidance import (apex_teacher, return_teacher, guidance_rewards,
+                                    half_table_quality, validate_return_quality_config,
+                                    ReleaseLatch, settings)
+from airbot_tt.ball import load_ball_config
 from airbot_tt.config import ROOT
 from airbot_tt.pace_predictor import Predictor, PredictionHook, FrozenPredictor, FixedMeanPredictor, windows, actor_frame
 
 
 class GuidanceTests(unittest.TestCase):
+    quality_cfg = dict(schema='half-table-return-v1', table_scale_m=.3, net_scale_m=.1,
+                       horizon_s=2., weight=1., legal_return=5, unsafe=-2)
+
+    def test_half_table_quality_ballistic_solution_and_no_central_target(self):
+        c=load_ball_config();c['drag_coefficient']=0.
+        surface=c['table_top_m']+c['radius_m'];g=c['gravity_m_s2']
+        state=np.array([-.8,0,1.2,3.,0,1.5])
+        t=(state[5]+np.sqrt(state[5]**2+2*g*(state[2]-surface)))/g
+        crossing=-state[0]/state[3]
+        expected_z=state[2]+state[5]*crossing-.5*g*crossing**2
+        for y in (-.7,0,.7):
+            state[1]=y
+            q=half_table_quality(state,cfg=self.quality_cfg,config=c)
+            self.assertTrue(q['valid']);self.assertTrue(q['crossed_before_plane'])
+            np.testing.assert_allclose(q['plane_xy_m'],[state[0]+state[3]*t,y],atol=1e-9)
+            self.assertAlmostEqual(q['plane_time_s'],t,places=9)
+            self.assertAlmostEqual(q['net_z_m'],expected_z,places=9)
+            self.assertEqual(q['quality'],1.)
+        self.assertIsInstance(validate_return_quality_config(self.quality_cfg)['legal_return'],float)
+
+    def test_half_table_quality_orders_failed_flights_and_is_continuous_at_edge(self):
+        c=load_ball_config();c['drag_coefficient']=0.
+        scores=[]
+        for vx in (-1.,0.,1.):
+            q=half_table_quality([-.4,0,1.,vx,0,0],cfg=self.quality_cfg,config=c)
+            self.assertTrue(q['valid']);self.assertFalse(q['crossed_before_plane'])
+            self.assertIsNone(q['net_z_m']);self.assertIsNone(q['net_time_s'])
+            self.assertGreater(q['quality'],0);scores.append(q['quality'])
+        self.assertLess(scores[0],scores[1]);self.assertLess(scores[1],scores[2])
+        low=[-.15,0,.87,3,0,0]
+        self.assertFalse(return_teacher(low,config=c)['valid'])
+        q=half_table_quality(low,cfg=self.quality_cfg,config=c)
+        self.assertTrue(q['valid']);self.assertTrue(q['crossed_before_plane'])
+        self.assertGreater(q['net_deficit_m'],0);self.assertGreater(q['quality'],0)
+        self.assertAlmostEqual(q['quality'],1/(1+q['net_deficit_m']/.1))
+        edge=c['table_size_m'][1]/2
+        for offset in (-1e-6,0.,1e-6,.3):
+            q=half_table_quality([-.8,edge+offset,1.2,3,0,1.5],cfg=self.quality_cfg,config=c)
+            self.assertTrue(q['valid'])
+            self.assertAlmostEqual(q['distance_to_half_table_m'],max(offset,0.))
+            self.assertAlmostEqual(q['crossing_side_error_m'],max(offset,0.))
+            self.assertAlmostEqual(q['quality'],1/(1+2*max(offset,0.)/.3))
+
+    def test_half_table_quality_invalid_domain_has_no_fabricated_geometry(self):
+        for state,override,reason in [
+                ([np.nan,0,1.,3,0,0],{},'nonfinite_state'),
+                ([0.,0,1.,3,0,0],{},'not_before_net'),
+                ([-.8,0,.78,3,0,0],{},'not_above_plane'),
+                ([-.8,0,1.2,3,0,1.5],{'horizon_s':.001},'plane_beyond_horizon')]:
+            q=half_table_quality(state,cfg={**self.quality_cfg,**override})
+            self.assertFalse(q['valid']);self.assertEqual(q['reason'],reason)
+            self.assertEqual(q['quality'],0.);self.assertIsNone(q['plane_xy_m'])
+            self.assertIsNone(q['net_z_m']);self.assertIsNone(q['net_deficit_m'])
+
     def test_teacher_phases_and_no_robot_fallback(self):
         self.assertTrue(apex_teacher([.5,0,2.2,-3.3,0,-1.4])['valid'])
         for kw,state in [({'hit':True},[-.4,0,1.1,-1,0,1]),

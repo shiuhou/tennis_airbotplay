@@ -123,6 +123,18 @@ H0–H4先用相符版本的官方服務／SDK／範例，確認副作用後才�
 
 首次更新診斷由 `tests/pace_update.py` 使用原 PPO 的深拷貝與 optimizer hooks 完成，不改上游 update。各候選共用同一 rollout、初始權重與更新 RNG；先核對重算的 mu／sigma／log-prob，再記每次 optimizer step 前後的整批 KL 和裁切後梯度範數。診斷以獨立來源／結果留存，不寫回訓練權重。訓練的可選初始 learning-rate 覆寫會進入實際 cfg、protocol 和 checkpoint；reward、action、teacher 仍使用原設定。
 
+2026-11-25提出的[整半桌獎勵與PPO研究設計](../../doc/notes/return_reward_ppo.md)已於2026-11-30（Asia/Shanghai）接成獨立`R / half-table-return-v1`變體。`PaceEnv`要求顯式`return_quality`配置，沿用真實離拍latch與事件機；`half_table_quality`以相同重力／阻力求無碰撞自由飛行的整半桌距離及過網不足，只在首次有效離拍給最多+1，實際legal+5、unsafe−2，保留raw action平滑成本。R不領contact／apex分，Actor仍115維、Critic200維，正常動作與物理參數不變；Q不決定成功。
+
+R經`train_pace.train_return`與`configs/pace_return.json`運行。本地`ReturnPPO`使用固定PACE來源的Storage／GAE及原clipped loss，新增固定std=.10（排除optimizer）、gamma=.998／lambda=.98、96步rollout、固定lr=1e−5與BC均值錨定。每次optimizer step前以整批KL>.01停止該批更新，最終>.02停止候選；這是明確實作的停止條件，不是原`desired_kl`語意。Critic先在完整、真正terminated回合的MC目標上單獨預熱，Actor／std不動，再建立fresh PPO optimizer；timeout沿原terminal Critic只補一次。A–E及官方原檔保留各自契約。
+
+候選2Actor透過獨立研究轉移介面核對歷史artifact及三seedgate，要求原始seeded policy完全一致後才載Actor；新R首次五球重播再比對歷史逐球分類，不改舊receipt或把舊PASS冒稱新reward已驗證。第一批五球訓練已完整完成及重載，最後三seed皆1/5碰拍、0合法，工程PASS而效用FAIL，已否決直接延長；負結果與來源保留於[同一筆記](../../doc/notes/return_reward_ppo.md#2026-11-30首批三seed完成配方效用fail)。
+
+合成候選`half-table-return-synthetic-v1`以`configs/pace_return_synthetic.json`走同一`train_return`：`serve_bank=null`，顯式Z2.3／Y±.015m，重用原合成reset與`evaluate(7511,32)`。`validate_m74_actor_transfer`／`load_m74_actor`透過整合verification→combined重播→checkpoint的來源鏈轉移每seed對應的舊A最後Actor，保留新Critic／std／RNG，不載舊optimizer；新R初始評估前16球再比對歷史分類。reward／PPO配方沿用，但均值錨定參考改為歷史A，故`bc_mean_shift_std`此時表示相對A的偏移。Actor仍無goal欄位。
+
+R模型保存有效配置、來源SHA、optimizer、凍結參考與RNG，收尾重載最後checkpoint再評。runner另報`interrupted_training_episodes`，記錄週期評估／收尾重置前的未完成訓練回合；training完成回合率仍只是診斷，開發評估另報完整五球或32球分母。2026-11-30合成三seed已全部完成，初始合法32／3／32，最後及重載32／32／5（每seed32球），中央框0／32／0。工程PASS，但7103退化使跨seed穩定性FAIL；保留第32輪最後模型，不事後改選第24輪。7103最後八輪帶噪聲完成回合164/179合法、最後均值評估5/32合法且27個wrong_bounce皆碰網；隨後固定最後模型與相同32球的配對已確認mean5/32、原std=.10採樣32/32，兩者皆32hit。這確認本模型在已讀開發球上的採樣／均值落差，未證明三seed穩定性或更新退化的原因。M8仍未實作。
+
+`pace-eval`已新增R只讀分支，`--pace-study-config`接受`airbot-return-evaluation-v1` JSON明訂模型seed、mean／sample、回合數、來球seed及採樣seed。sample std要求與checkpoint相同，合成回合數要求環境整倍數；保存初始球狀態並核對兩模式相同、policy參數不變，無optimizer或訓練更新。R模型／結果／protocol來源鏈及historical-to-current差異另存，不改舊receipt。下一份`pace_return_lower_noise.json`正在接合：各seed續載自己的最後Actor／Critic及凍結參考，以std=.03、anchor=.0018維持相同raw偏移懲罰，重新預熱Critic並建立fresh PPO optimizer；首段7103已從5/32恢復32/32並觸KL停損；下一seed初始化的生命週期serve計數假失配正修復，整批未完成。
+
 `ShotEvents`／`TensorShotEvents`共用`rally_net_contact_v2`規則識別：net只記接觸，跨網判定先於同子步落桌，取消net接觸及截面高度的立即終止。tensor保留歷史outcome編號3以讀舊報告，現行不再發出該結果；net_touched獨立重置並寫入episode。PhysX網碰撞材質／幾何不變，解析預測器的net_hit／unsupported仍表示預測範圍終止，不是任務失敗。`pace-eval`驗證checkpoint雜湊與完整cfg，使用原均值策略／7201來球，只重評不建立optimizer；報告包含規則版本、新舊分類及實測episode時長。
 
 ## 凸包碰撞預檢與單變因來球對照
@@ -229,3 +241,6 @@ DeepMind audit是獨立資料診斷，不改訓練env。`configs/deepmind_source
 四案接管擴充沿用原probe與記錄器，保留球在共同評測中的環境索引；只計指定env首episode，其餘padding排除。成功後綴以採集Actor SHA／raw ID／切點識別，避免同時刻的不同實際狀態被錯當重複。`tests/pace_bc_refine.py`直接重用原資料加權、PACE ActorCritic、完整五球評測及配對噪聲；792筆資料另存固定來源及逐軌跡質量。候選1的固定Adam與候選2的官方CosineAnnealingLR僅在此研究入口選擇，未改生產PPO預設。兩配方保留以重現受控比較，不繼續新增未驗變體。
 
 `airbot-contact-refinement-v1`明確描述變更後的擬合配方。初始化驗證重算三seed的五球及重載結果、核對最後update數、資料／protocol／權重／原initial及目前來源SHA；原BC v1繼續保留原配方與來源限制。通過後仍由原`--pace-actor-init`只載Actor，PPO使用fresh optimizer。歷史證據的逆差異只用於重建精確舊來源，不把歷史PASS改認為新來源PASS。詳細資料流、限制與命令見[自主修正BC筆記](../../doc/notes/deepmind_ppo.md#自主修正bc最多三個候選)。
+
+
+2026-11-30能力判讀補充：窄Z2.3/Y±.015上的R低噪聲三seed32/32只作配方/技能保留診斷。此題目尚無對固定同一套動作的閉環優勢證據，不能稱為看球動態接球；窄分布goal接合未實作並已撤下。後續先用位置/方向不同來球及固定動作對照研究反應式合法回球，goal擴展延後。原五球12250已有可重播的正常drive合法noise示範，保留原事件規則及完整失敗資料，優先用於學習接口。

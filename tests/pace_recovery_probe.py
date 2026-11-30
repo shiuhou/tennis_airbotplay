@@ -13,11 +13,14 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--original-bc', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
-    parser.add_argument('--stage', choices=['probe', 'remaining'], required=True)
+    parser.add_argument('--stage', choices=['probe', 'remaining', 'legal'], required=True)
+    parser.add_argument('--policy-directory', type=Path, help='Completed legal-BC batch for --stage legal')
     AppLauncher.add_app_launcher_args(parser)
     args = parser.parse_args()
     if args.output.exists():
         parser.error('Choose an unused output directory; existing evidence is protected')
+    if args.stage=='legal' and args.policy_directory is None:
+        parser.error('--stage legal requires --policy-directory')
     app = AppLauncher(args, fast_shutdown=True).app
 
 import numpy as np
@@ -38,7 +41,7 @@ def rmse(x):
     return float(np.sqrt(np.mean(np.asarray(x, dtype=np.float64)**2)))
 
 
-def episode(env, policy, script, switch, bank_index=0):
+def episode(env, policy, script, switch, bank_index=0, *, record_phase=False):
     from pace_bank import _MotionCapture
     # Retain each ball's historical spatial index; padding repeats this ball only.
     scored = bank_index
@@ -60,7 +63,10 @@ def episode(env, policy, script, switch, bank_index=0):
                 if controller.tick == SWITCH:
                     switch_snapshot = capture.snapshot()[scored]
                 writes = env.state_writes
-                obs, _, _, done, info = env.step(controller.act_inference(obs), auto_reset=False)
+                phase=int(env.events.phase[scored]) if record_phase else None
+                actions=controller.act_inference(obs)
+                if record_phase:controller.records[scored][-1]['phase']=phase
+                obs, _, _, done, info = env.step(actions, auto_reset=False)
                 normal_writes += env.state_writes - writes
                 assert normal_writes == 0
                 if done[scored]:
@@ -89,7 +95,8 @@ def episode(env, policy, script, switch, bank_index=0):
         last = np.flatnonzero(trace['prehit'])[-1]
         assert trace['elapsed_s'][last] < row['motion']['impact']['time_s'] <= trace['elapsed_s'][last]+1/48+2e-5
     return row, trace, dict(normal_motion_state_writes=normal_writes, padding_resets=padding_resets,
-                            switch_snapshot=switch_snapshot)
+                            switch_snapshot=switch_snapshot,
+                            script_hold_steps=int(np.sum(trace['tick']>=max(switch,len(script)))))
 
 
 def compare(traces, references, policy, device):
@@ -422,11 +429,166 @@ def remaining(original_bc, output, device):
     return result
 
 
+def legal_probe_inputs(original_bc,policy_directory):
+    """Transfer verified data across the explicitly recorded generic-bank extension."""
+    from pace_m7 import source_hashes
+    from airbot_tt.pace_serves import FixedServeBank,FIVE_SERVE_IDS
+    original_bc,policy_directory=Path(original_bc),Path(policy_directory)
+    witness=ROOT/'.agents/runs/foundation/m7/return_study/legal_witness_capture'
+    inputs={}
+    def bound(path):
+        inputs[str(path.resolve())]=sha256(path)
+        return read(path)
+    parent=bound(policy_directory/'protocol.json');completed=bound(policy_directory/'results.json')
+    proof=bound(witness/'noise_witness.json');old=bound(witness/'noise_witness_protocol.json')
+    data_path=witness/'noise_witness.pt';inputs[str(data_path.resolve())]=sha256(data_path)
+    bank_path=original_bc.parent/'manifest.json';inputs[str(bank_path.resolve())]=sha256(bank_path)
+    bank=FixedServeBank(bank_path)
+    cfg=read(ROOT/'configs/pace_rl.json');cfg.update(serve_bank_sha256=bank.sha256,serve_bank_manifest=bank.manifest)
+    if (parent['schema']!='airbot-legal-bc-v1' or completed['status']!='PASS'
+            or completed['process_exit_code']!=0 or completed['protocol_sha256']!=sha256(policy_directory/'protocol.json')
+            or parent['checkpoint_selection']!='last' or parent['seeds']!=[7101,7102,7103]
+            or cfg!=parent['cfg'] or cfg!=old['actor_provenance']['historical_cfg']
+            or proof['status']!='PASS' or not proof['completed'] or not proof['demonstration_usable']
+            or proof['witness_status']!='PASS' or proof['replay_status']!='PASS'
+            or proof['protocol_sha256']!=sha256(witness/'noise_witness_protocol.json')
+            or proof['data_sha256']!=sha256(data_path)
+            or proof['data_sha256']!='233bc95b4d27f85a1180845b21853e080ab970b43ef78b047123711e968477e8'):
+        raise ValueError('Legal suffix probe requires the completed BC batch and bound legal witness')
+    index=list(FIVE_SERVE_IDS).index(12250)
+    for mode in ('capture','replay'):
+        rows=proof[mode]['episodes']
+        if ([r['raw_id'] for r in rows]!=list(FIVE_SERVE_IDS)
+                or rows[index]['outcome']!='legal_return'
+                or any(r['initial_state']!=bank.rows[i]['state'] for i,r in enumerate(rows))):
+            raise ValueError('Witness ball identities/states or actual legal outcome changed')
+    data=torch.load(data_path,map_location='cpu',weights_only=True)
+    selected=data['trajectory_ids']==index
+    if (data['raw_ids']!=list(FIVE_SERVE_IDS) or data['protocol_sha256']!=proof['protocol_sha256']
+            or not torch.equal(data['ticks'][selected],torch.arange(52))):
+        raise ValueError('Expected the complete same-time 52-step raw12250 action sequence')
+    script=data['actions'][selected].clone()
+    if script.shape!=(52,6) or not torch.isfinite(script).all() or script.abs().max()>1:
+        raise ValueError('Invalid saved raw action sequence')
+    # New bank types/evaluation batching do not invalidate immutable old data.
+    # The runner also gained the read-only dynamic evaluation entry point.
+    # Physical/control sources outside these adapters must remain exact.
+    allowed={'src/airbot_tt/pace_serves.py','src/airbot_tt/pace_env.py',
+             'tests/pace_bank.py','scripts/train_pace.py'}
+    mappings=[]
+    for label,record in (('legal_bc',parent),('witness',old)):
+        historical={**record['source_sha256'],**record['bc_source_sha256'],**record.get('study_source_sha256',{})}
+        if label=='witness':historical['tests/pace_bc_rollout.py']=record['script_sha256']
+        for name,expected in historical.items():
+            current=sha256(ROOT/name)
+            if current!=expected and name not in allowed:
+                raise ValueError('Protected source changed: '+name)
+            mappings.append(dict(evidence=label,path=name,historical_sha256=expected,current_sha256=current,
+                reason='Explicit generic-bank extension; fixed-five states/config retained' if current!=expected else 'Unchanged'))
+    current={**source_hashes(),**bc_source_hashes()}
+    for path in (Path(__file__),ROOT/'tests/pace_recovery.py'):
+        current[str(path.relative_to(ROOT))]=sha256(path)
+    checkpoints=[]
+    if [r['seed'] for r in completed['runs']]!=parent['seeds']:
+        raise ValueError('Expected all three completed legal-BC seeds')
+    for summary in completed['runs']:
+        seed=summary['seed'];result=bound(policy_directory/f'bc_{seed}.json')
+        path=policy_directory/f'actor_{seed}.pt';inputs[str(path.resolve())]=sha256(path)
+        checkpoint=torch.load(path,map_location='cpu',weights_only=True)
+        if (result!=summary or result['actor_sha256']!=sha256(path) or checkpoint['seed']!=seed
+                or checkpoint['protocol_sha256']!=completed['protocol_sha256']
+                or checkpoint['fitting']['optimizer_steps']!=parent['fit']['updates']):
+            raise ValueError('Legal-BC last Actor identity changed')
+        checkpoints.append((seed,checkpoint,result))
+    return dict(cfg=cfg,bank_path=bank_path,index=index,script=script,checkpoints=checkpoints,
+                input_sha256=inputs,source_sha256=current,historical_to_current=mappings,
+                parent_protocol_sha256=completed['protocol_sha256'],witness_sha256=proof['data_sha256'])
+
+
+def legal_probe(original_bc,output,device,policy_directory):
+    """Six real episodes: each last Actor versus its tick12 legal-action takeover."""
+    from airbot_tt.pace_env import PaceEnv
+    from train_pace import original_ppo,validate_return_replay
+    started=time.monotonic();loaded=legal_probe_inputs(original_bc,policy_directory)
+    output=Path(output);output.mkdir(parents=True,exist_ok=False)
+    protocol=dict(schema='airbot-legal-suffix-probe-v1',raw_id=12250,seeds=[7101,7102,7103],
+        switch_tick=SWITCH,scored_episodes=6,num_envs=16,canonical_env=loaded['index'],
+        conditions=['autonomous','takeover'],cfg=loaded['cfg'],policy_directory=str(Path(policy_directory).resolve()),
+        parent_protocol_sha256=loaded['parent_protocol_sha256'],witness_sha256=loaded['witness_sha256'],
+        input_sha256=loaded['input_sha256'],source_sha256=loaded['source_sha256'],
+        historical_to_current=loaded['historical_to_current'],
+        padding='Same raw12250 in every slot; only its canonical slot3 is scored, as in the existing recovery probe.',
+        takeover='Real learner prefix through tick11; original raw12250 witness action at the same absolute tick from tick12 onward.',
+        tail='After saved tick51 hold its final raw action until the actual terminal event; report hold steps.',
+        eligibility='Only actually legal takeover episodes with matching autonomous prefix and unchanged control/event rules; actual suffix obs/action/phase through termination, including any declared hold.',
+        scope='Known-ball recovery diagnosis and conditional data collection, not an autonomous skill or generalization result',
+        bc_updates=0,ppo_transitions=0)
+    save(output/'protocol.json',protocol)
+    torch.set_num_threads(1);ActorCritic,_=original_ppo();p=loaded['cfg']['ppo']
+    env=PaceEnv(16,device,group='A',serve_bank=loaded['bank_path'])
+    effective_cfg={**env.cfg,'serve_bank_sha256':env.serve_bank.sha256,'serve_bank_manifest':env.serve_bank.manifest}
+    if env.policy_dt!=1/48 or env.decimation!=20 or effective_cfg!=loaded['cfg']:
+        raise ValueError('Probe environment/control/config changed')
+    script=loaded['script'].to(device);runs=[];all_traces={};candidates=[]
+    for seed,checkpoint,prior in loaded['checkpoints']:
+        torch.manual_seed(seed)
+        policy=ActorCritic(115,200,6,actor_hidden_dims=p['hidden'],critic_hidden_dims=p['hidden'],
+                          activation='elu',init_noise_std=p['init_std']).to(device)
+        policy.actor.load_state_dict(checkpoint['actor']);policy.eval()
+        before={k:v.detach().clone() for k,v in policy.state_dict().items()}
+        traces={};cases={};checks={};no_switch=int(np.ceil(env.shot['timeout_s']/env.policy_dt))+2
+        for name,switch in (('autonomous',no_switch),('takeover',SWITCH)):
+            cases[name],traces[name],checks[name]=episode(env,policy,script,switch,
+                bank_index=loaded['index'],record_phase=True)
+            print('LEGAL_SUFFIX',seed,name,cases[name]['hit'],cases[name]['outcome'],flush=True)
+        old=prior['evaluation']['episodes'][loaded['index']]
+        baseline=validate_return_replay(dict(total=1,event_rules=env.events.rules,episodes=[cases['autonomous']]),
+            dict(total=1,event_rules=prior['evaluation']['event_rules'],episodes=[old]))
+        prefix_errors={key:float(np.abs(traces['autonomous'][key][:SWITCH+1]-traces['takeover'][key][:SWITCH+1]).max())
+            for key in ('actual_observation','measured_q_minus_nominal','measured_qd','previous_action','learner_action',
+                        *('command_'+field for field in COMMAND))}
+        prefix_ok=all(error<=1e-6 for error in prefix_errors.values())
+        prefix_ok=prefix_ok and np.array_equal(traces['autonomous']['action'][:SWITCH],traces['takeover']['action'][:SWITCH])
+        eligible=cases['takeover']['outcome']=='legal_return' and prefix_ok
+        trace=traces['takeover'];ticks=np.flatnonzero(trace['tick']>=SWITCH) if eligible else np.array([],dtype=np.int64)
+        if eligible:
+            candidates.append(dict(seed=seed,raw_id=12250,switch_tick=SWITCH,outcome='legal_return',
+                ticks=torch.from_numpy(trace['tick'][ticks].copy()),
+                observations=torch.from_numpy(trace['actual_observation'][ticks].copy()),
+                actions=torch.from_numpy(trace['action'][ticks].copy()),
+                phases=torch.from_numpy(trace['phase'][ticks].copy()),
+                prehit=torch.from_numpy(trace['prehit'][ticks].copy()),
+                script_hold_steps=checks['takeover']['script_hold_steps']))
+        for name,trace in traces.items():
+            all_traces.update({f's{seed}_{name}_{key}':value for key,value in trace.items()})
+        if any(not torch.equal(value,policy.state_dict()[key]) for key,value in before.items()):
+            raise RuntimeError('Probe changed policy parameters')
+        runs.append(dict(seed=seed,episodes=cases,checks=checks,baseline_replay=baseline,
+            prefix_max_abs=prefix_errors,prefix_status='PASS' if prefix_ok else 'FAIL',
+            data_eligible=eligible,candidate_samples=len(ticks),weights_unchanged=True))
+    np.savez_compressed(output/'traces.npz',**all_traces);torch.save(candidates,output/'candidates.pt')
+    if (any(sha256(Path(path))!=digest for path,digest in loaded['input_sha256'].items())
+            or any(sha256(ROOT/path)!=digest for path,digest in loaded['source_sha256'].items())):
+        raise RuntimeError('Probe inputs or sources changed during collection')
+    result=dict(status='PASS',schema=protocol['schema'],scored_episodes=6,runs=runs,
+        autonomous_legal=sum(r['episodes']['autonomous']['outcome']=='legal_return' for r in runs),
+        takeover_legal=sum(r['episodes']['takeover']['outcome']=='legal_return' for r in runs),
+        candidate_trajectories=len(candidates),candidate_samples=sum(r['candidate_samples'] for r in runs),
+        protocol_sha256=sha256(output/'protocol.json'),traces_sha256=sha256(output/'traces.npz'),
+        candidates_sha256=sha256(output/'candidates.pt'),bc_updates=0,ppo_transitions=0,
+        elapsed_s=time.monotonic()-started)
+    save(output/'probe.json',result)
+    return result
+
+
 if __name__ == '__main__':
     code=0
     try:
-        run = remaining if args.stage == 'remaining' else probe
-        result=run(args.original_bc,args.output,args.device)
+        if args.stage=='legal':
+            result=legal_probe(args.original_bc,args.output,args.device,args.policy_directory)
+        else:
+            run = remaining if args.stage == 'remaining' else probe
+            result=run(args.original_bc,args.output,args.device)
         print('RECOVERY_STAGE_COMPLETE',args.stage,result['status'],flush=True)
     except BaseException:
         import traceback

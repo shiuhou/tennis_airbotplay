@@ -62,7 +62,7 @@ class Demonstrations:
                     times=torch.tensor(self.times), phases=torch.tensor(self.phases))
 
 
-def noisy_evaluation(env, policy, seed, repetition):
+def noisy_evaluation(env, policy, seed, repetition, *, noise_std=None, capture=False, record_step=None):
     """Independent per-ball streams shared by original and BC policies.
 
 The actor mean remains a function of its own closed-loop observations. Only the
@@ -70,6 +70,9 @@ standard normal draws are paired, not the resulting state or episode duration.
 """
     from pace_bank import evaluate_bank
     cfg = recipe()
+    std = cfg['noise_std'] if noise_std is None else noise_std
+    if not np.isfinite(std) or std < 0:
+        raise ValueError('Noise standard deviation must be finite and nonnegative')
     streams = [np.random.default_rng(np.random.SeedSequence([cfg['noise_seed'], seed, row['id'], repetition]))
                for row in env.serve_bank.rows]
 
@@ -79,11 +82,14 @@ standard normal draws are paired, not the resulting state or episode duration.
             noise = np.zeros((env.n, 6), dtype=np.float32)
             for i, rng in enumerate(streams):
                 noise[i] = rng.standard_normal(6)
-            return mean + cfg['noise_std'] * env.tensor(noise)
+            actions = mean + std * env.tensor(noise)
+            if record_step is not None:
+                record_step(obs, actions)
+            return actions
 
-    result = evaluate_bank(env, NoisyActor(), capture=False)
+    result = evaluate_bank(env, NoisyActor(), capture=capture)
     result.update(scope='Closed-loop Gaussian action-noise diagnostic on five inspected train states',
-                  training_seed=seed, repetition=repetition, noise_std=cfg['noise_std'],
+                  training_seed=seed, repetition=repetition, noise_std=std,
                   noise_seed=cfg['noise_seed'])
     return result
 

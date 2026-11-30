@@ -1,0 +1,43 @@
+{
+  "schema": "airbot-return-study-v1",
+  "variant": "half-table-return-v1",
+  "scope": "Development on five inspected train serves; not final M8 evaluation",
+  "serve_bank": ".agents/runs/foundation/m7/deepmind_five/manifest.json",
+  "actor_initialization": ".agents/runs/foundation/m7/deepmind_five/refinement/candidate_2",
+  "seeds": [7101, 7102, 7103],
+  "num_envs": 16,
+  "iterations": 64,
+  "evaluation_interval": 8,
+  "maximum_seconds_per_seed": 2700,
+  "checkpoint_selection": "last",
+  "resume_directory": null,
+  "return_quality": {
+    "schema": "half-table-return-v1",
+    "table_scale_m": 0.30,
+    "net_scale_m": 0.10,
+    "horizon_s": 2.0,
+    "weight": 1.0,
+    "legal_return": 5.0,
+    "unsafe": -2.0
+  },
+  "ppo": {
+    "steps": 96,
+    "epochs": 2,
+    "minibatches": 4,
+    "learning_rate": 0.00001,
+    "gamma": 0.998,
+    "lambda": 0.98,
+    "entropy": 0.0,
+    "clip": 0.2,
+    "init_std": 0.10,
+    "anchor_coef": 0.02,
+    "kl_stop": 0.01,
+    "kl_abort": 0.02
+  },
+  "critic_warmup": {
+    "steps": 96,
+    "epochs": 10,
+    "minibatches": 4,
+    "learning_rate": 0.0001
+  }
+}

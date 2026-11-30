@@ -596,10 +596,223 @@ def compare_return_radius():
     return result
 
 
+def forward_witness_search(output=None, maximum_seconds=1800):
+    """Search two train balls over achievable face contacts, then preflight drives.
+
+    No prescribed outgoing target/normal and no centre-of-face restriction. This
+    Strike joint velocity and acceleration are free. Preparation/recovery stay
+    C2-continuous and retain the original limits. This finite family cannot
+    establish global impossibility.
+    """
+    from functools import lru_cache
+    from scipy.integrate import solve_ivp
+    from scipy.optimize import minimize
+    from scipy.spatial import cKDTree, ConvexHull
+    from airbot_tt.ball import drag_force
+    from airbot_tt.kinematics import Kinematics, pose_matrix
+    from airbot_tt.pace_guidance import half_table_quality
+    from airbot_tt.trajectory import StrikeTrajectory
+
+    destination=BASE/'forward_witness' if output is None else Path(output)
+    destination.mkdir(parents=True,exist_ok=True)
+    if (destination/'protocol.json').exists():
+        raise FileExistsError('Preserve completed or interrupted forward witness evidence')
+    started=time.monotonic();geometry=json.loads((ROOT/'assets/derived/racket/geometry.json').read_text())
+    tcp=geometry['racket_tcp_candidate'];link6_tcp=pose_matrix(tcp['position_link6_m']+tcp['quaternion_link6_wxyz'])
+    flange=np.eye(4);flange[2,3]=.0865
+    # racket_model() regenerates a shared URDF; this research only reads it.
+    urdf=ROOT/'.agents/runs/foundation/racket/airbot_racket.urdf'
+    model=Kinematics(urdf,tcp_transform=np.linalg.solve(flange,link6_tcp))
+    model.tool_profile=json.loads((ROOT/'configs/racket.json').read_text())
+    model.tool_geometry=geometry;model.link6_tcp=link6_tcp
+    model,checker,bc,strike,rl,shot,base=search_context(model)
+    workspace=ROOT/'.agents/runs/foundation/workspace/samples.npz'
+    data=np.load(workspace);faces=data['face_local_m'];face_count=len(faces)
+    qs=data['current_q'];rotations=data['current_rotation'];positions=data['current_tcp']
+    nominal=np.array(strike['ready_q_rad']);scale=np.array(rl['action_scale_rad'])
+    lower=np.maximum(model.lower,nominal-scale);upper=np.minimum(model.upper,nominal+scale)
+    np.testing.assert_allclose(model.fk(qs[0])[:3,3]+base,positions[0],atol=1e-10)
+    assert np.all(qs>=lower-1e-9) and np.all(qs<=upper+1e-9)
+    points=np.einsum('nij,pj->npi',rotations,faces+[0,0,bc['radius_m']])+positions[:,None,:]
+    tree=cKDTree(points.reshape(-1,3));outline=ConvexHull(faces[:,:2]).equations
+    # Final contact must lie on an actual planar CAD triangle, not just its hull.
+    from airbot_tt.collision import stl_triangles
+    triangles=stl_triangles(ROOT/geometry['components']['paddle']['mesh'])
+    planar=(triangles-link6_tcp[:3,3])@link6_tcp[:3,:3]
+    planar=planar[np.max(abs(planar[:,:,2]),axis=1)<2e-5,:,:2]
+    def on_face(xy):
+        a=planar[:,1]-planar[:,0];b=planar[:,2]-planar[:,0];c=xy-planar[:,0]
+        det=a[:,0]*b[:,1]-a[:,1]*b[:,0];valid=abs(det)>1e-12
+        u=(c[valid,0]*b[valid,1]-c[valid,1]*b[valid,0])/det[valid]
+        v=(a[valid,0]*c[valid,1]-a[valid,1]*c[valid,0])/det[valid]
+        return bool(np.any((u>=-1e-8)&(v>=-1e-8)&(u+v<=1+1e-8)))
+    contacts={r['id']:r for name in ('position_search','position_remaining')
+              for r in json.loads((BASE/f'{name}.json').read_text())['rows'] if r['accepted']}
+    forecasts={r['id']:r for r in json.loads((BASE/'forecasts.json').read_text())}
+    quality_cfg=json.loads((ROOT/'configs/pace_return.json').read_text())['return_quality']
+    previous_path=BASE/'forward_witness/joint_velocity/search.json'
+    previous=json.loads(previous_path.read_text()) if previous_path.exists() else None
+    protocol=dict(schema='airbot-forward-face-witness-v3',ids=[12250,9378,5255],
+        selection='12250/9378 from previous forward solutions; 5255 added after actual R7102 update38 release crossed net plane low (Q=.53049)',
+        seeds_per_ball={12250:4,9378:4,5255:2},contact_window_offset_s=[-.12,.12],workspace_nearness_m=.01,
+        added_5255_release=dict(time_s=.661459,state=[-.845084,-.047835,1.07783,2.840465,-.166563,.7844],
+                              seed_window_s=[.621459,.681459],meaning='Measured release time is not assumed to be first impact'),
+        parameterization='q[6], impact time, qdot[6], qddot[6]; free finite-face contact, C2 quintics',
+        optimizer='SLSQP, at most 160 iterations per seed',maximum_seconds=maximum_seconds,
+        face_margin_m=.003,landing_margin_m=.04,net_margin_m=.02,
+        source_sha256=source_hashes(),code_sha256=sha(__file__),
+        input_sha256={str(p.relative_to(ROOT)):sha(p) for p in
+            (workspace,urdf,ROOT/'assets/derived/racket/geometry.json',ROOT/'configs/pace_return.json',
+             BASE/'position_search.json',BASE/'position_remaining.json',BASE/'forecasts.json',
+             ROOT/'src/airbot_tt/pace_guidance.py')},
+        scope='Finite CPU witness search, unchanged six-joint drives/physics; no PPO or PhysX')
+    if previous is not None:protocol['input_sha256'][str(previous_path.relative_to(ROOT))]=sha(previous_path)
+    (destination/'protocol.json').write_text(json.dumps(protocol,indent=2)+'\n')
+    rows=[];candidates=[];samples=np.linspace(0,1,41)
+    basis=np.array([samples**k for k in range(6)]).T
+    dbasis=np.array([np.zeros_like(samples)]+[k*samples**(k-1) for k in range(1,6)]).T
+    ddbasis=np.array([np.zeros_like(samples)]*2+[k*(k-1)*samples**(k-2) for k in range(2,6)]).T
+    inverse=np.linalg.inv(np.array([[1,1,1],[3,4,5],[6,12,20]],dtype=float))
+    class SearchPath:
+        """Only this experiment's C2 path; production trajectory is unchanged."""
+        def __init__(self,coefficients,durations):
+            self.coefficients=coefficients;self.durations=durations
+            self.ends=np.cumsum(durations);self.duration=float(self.ends[-1])
+            for coeff,duration in zip(coefficients,durations):
+                for axis in range(6):
+                    polynomial=np.polynomial.Polynomial(coeff[:,axis])
+                    for order,lo,hi in ((0,lower[axis],upper[axis]),(1,-1.5,1.5),(2,-8.,8.)):
+                        derivative=polynomial.deriv(order)/duration**order
+                        roots=derivative.deriv().roots()
+                        values=derivative(np.array([0.,1.]+[z.real for z in roots if abs(z.imag)<1e-9 and 0<z.real<1]))
+                        if values.min()<lo-1e-8 or values.max()>hi+1e-8:
+                            raise ValueError(f'Continuous path limit: joint {axis+1}, derivative {order}')
+        def sample(self,t):
+            t=np.clip(float(t),0,self.duration);i=0 if t<self.ends[0] else 1
+            u=(t-(0 if i==0 else self.ends[0]))/self.durations[i]
+            return tuple(np.array([np.polynomial.Polynomial(self.coefficients[i][:,j]).deriv(order)(u)
+                /self.durations[i]**order for j in range(6)]) for order in range(3))
+    class BudgetExpired(Exception):pass
+    def budget():
+        if time.monotonic()-started>maximum_seconds:raise BudgetExpired()
+    for raw_id in protocol['ids']:
+        contact=contacts[raw_id];bounce=forecasts[raw_id]['bounce']
+        post=np.r_[bounce['position_m'],bounce['velocity_m_s']];post[5]*=-bc['table_restitution']
+        tmin=max(bounce['time_s']+.02,contact['arrival_s']-.12);tmax=contact['arrival_s']+.12
+        def rhs(t,s):return np.r_[s[3:],drag_force(s[3:],bc)/bc['mass_kg']+[0,0,-bc['gravity_m_s2']]]
+        flight=solve_ivp(rhs,(bounce['time_s'],tmax),post,method='DOP853',rtol=1e-10,atol=1e-12,dense_output=True)
+        if not flight.success:raise RuntimeError(flight.message)
+        @lru_cache(maxsize=256)
+        def evaluate(key):
+            budget();x=np.array(key);q=x[:6];t=x[6];qd=x[7:13];qdd=x[13:]
+            pose=model.fk(q);normal=pose[:3,2];incoming=flight.sol(t)
+            local=pose[:3,:3].T@(incoming[:3]-base-pose[:3,3]);offset=pose[:3,:3]@np.r_[local[:2],0.]
+            jac=model.jacobian(q);row=normal@(jac[:3]+np.cross(jac[3:].T,offset).T)
+            speed=float(row@qd);end=q+.5*strike['recovery_s']*qd+strike['recovery_s']**2*qdd/12
+            outgoing=incoming[3:]+(1+bc['paddle_restitution'])*(speed-incoming[3:]@normal)*normal
+            quality=half_table_quality(np.r_[incoming[:3],outgoing],cfg=quality_cfg,config=bc)
+            inequalities=[-(outline[:,:2]@local[:2]+outline[:,2])-.003,
+                          np.array([speed-incoming[3:]@normal-.01,normal[0]-.05])]
+            coefficients=[];durations=[]
+            for q0,q1,v0,v1,a0,a1,duration in ((nominal,q,np.zeros(6),qd,np.zeros(6),qdd,t-strike['reaction_delay_s']),
+                                      (q,end,qd,np.zeros(6),qdd,np.zeros(6),strike['recovery_s'])):
+                coeff=np.zeros((6,6));coeff[0]=q0;coeff[1]=duration*v0;coeff[2]=.5*duration**2*a0
+                coeff[3:]=inverse@np.array([q1-coeff[:3].sum(0),duration*v1-coeff[1]-2*coeff[2],duration**2*a1-2*coeff[2]])
+                coefficients.append(coeff);durations.append(duration)
+                pathq=basis@coeff;pathv=dbasis@coeff/duration;patha=ddbasis@coeff/duration**2
+                inequalities.extend(((pathq-lower-.0005).ravel(),(upper-pathq-.0005).ravel(),
+                                     (1.49-abs(pathv)).ravel(),(7.95-abs(patha)).ravel()))
+            if quality['valid']:
+                px,py=quality['plane_xy_m'];hl,hw=np.array(bc['table_size_m'][:2])/2
+                distance=np.hypot(max(0,.04-px,px-(hl-.04)),max(0,abs(py)-(hw-.04)))
+                net=max(0,bc['table_top_m']+bc['radius_m']+bc['net_height_m']+.02-quality['net_z_m']) if quality['crossed_before_plane'] else bc['net_height_m']+.02
+                objective=(distance+quality['crossing_side_error_m'])/.3+net/.1+.00001*float(qd@qd)+.000001*float(qdd@qdd)
+            else:objective=100.
+            return dict(pose=pose,normal=normal,incoming=incoming,local=local,qd=qd,end=end,
+                        outgoing=outgoing,quality=quality,objective=objective,
+                        equality=float(local[2]-bc['radius_m']),inequality=np.concatenate(inequalities),
+                        coefficients=coefficients,durations=durations)
+        # Reuse existing clear poses, choosing four diverse starts by outgoing
+        # quality and path violations. This is not a new workspace/IK grid.
+        nearby={}
+        for t in np.arange(tmin,tmax+1e-9,1/48):
+            if raw_id==5255 and not .621459<=t<=.681459:continue
+            state=flight.sol(t)
+            for flat in tree.query_ball_point(state[:3],.01):
+                qi,fi=divmod(flat,face_count);gap=np.linalg.norm(points[qi,fi]-state[:3])
+                old=nearby.get((qi,float(t)))
+                if old is None or gap<old:nearby[(qi,float(t))]=gap
+        ranked=[]
+        try:
+            for (qi,t),gap in nearby.items():
+                # Zero face speed is the neutral seed. Optimizer chooses speed.
+                x=np.r_[qs[qi],t,np.zeros(12)];value=evaluate(tuple(x))
+                score=value['objective']+100*abs(value['equality'])+20*max(0,-value['inequality'].min())
+                ranked.append((float(score),int(qi),x))
+            ranked.sort(key=lambda z:z[0]);seeds=[]
+            if previous is not None:
+                old=min((r for r in previous['rows'] if r['id']==raw_id),key=lambda r:r['objective'],default=None)
+                if old is not None:
+                    seeds.append(dict(x=np.r_[old['target_q'],old['arrival_s'],old['strike_qd'],np.zeros(6)],
+                        workspace_pose_index=old['workspace_pose_index'],initial_objective=old['objective']))
+            for score,qi,x in ranked:
+                if all(np.linalg.norm(x[:6]-s['x'][:6])>.15 for s in seeds):
+                    seeds.append(dict(x=x,workspace_pose_index=qi,initial_objective=score))
+                if len(seeds)==protocol['seeds_per_ball'][raw_id]:break
+            for index,seed in enumerate(seeds):
+                budget();print('FORWARD_WITNESS_START',raw_id,index,seed['workspace_pose_index'],flush=True)
+                result=minimize(lambda x:evaluate(tuple(x))['objective'],seed['x'],method='SLSQP',
+                    bounds=list(zip(lower,upper))+[(tmin,tmax)]+[(-1.49,1.49)]*6+[(-7.95,7.95)]*6,
+                    constraints=[dict(type='eq',fun=lambda x:evaluate(tuple(x))['equality']),
+                                 dict(type='ineq',fun=lambda x:evaluate(tuple(x))['inequality'])],
+                    options=dict(maxiter=160,ftol=1e-8))
+                x=result.x;value=evaluate(tuple(x));pose=value['pose'];quality=value['quality']
+                row=dict(id=raw_id,seed=index,workspace_pose_index=seed['workspace_pose_index'],
+                    optimizer_success=bool(result.success),optimizer_message=str(result.message),iterations=int(result.nit),
+                    arrival_s=float(x[6]),target_q=x[:6].tolist(),strike_qd=value['qd'].tolist(),strike_qdd=x[13:].tolist(),
+                    contact_local_m=value['local'].tolist(),normal=value['normal'].tolist(),
+                    incoming=value['incoming'].tolist(),outgoing=value['outgoing'].tolist(),
+                    quality=quality,objective=float(value['objective']),
+                    contact_plane_error_m=abs(value['equality']),minimum_constraint=float(value['inequality'].min()))
+                rows.append(row)
+                if abs(value['equality'])>2e-4 or value['inequality'].min()<-1e-5 or not on_face(value['local'][:2]):
+                    row['reason']='local_contact_or_path_constraints_not_solved'
+                else:
+                    try:
+                        path=SearchPath(value['coefficients'],value['durations'])
+                        # Full actual PositionCommand path includes hold/recovery
+                        # and all original sampled collision checks.
+                        checked=action_preflight(model,checker,path,x[6],pose,strike,rl,shot)
+                        row['preflight']=checked;row['reason']='accepted' if checked['accepted'] else checked['reason']
+                        if checked['accepted']:
+                            row['target_tcp_pose']=pose.tolist();row['state']=contact['state']
+                            duplicate=next((i for i,c in enumerate(candidates) if c['id']==raw_id
+                                and abs(c['arrival_s']-row['arrival_s'])<.002
+                                and np.linalg.norm(np.array(c['outgoing'])-row['outgoing'])<.02),None)
+                            if duplicate is None:candidates.append(row)
+                            else:row['duplicate_of_candidate']=duplicate
+                    except ValueError as error:row.update(reason='trajectory_rejected',detail=str(error))
+                print('FORWARD_WITNESS_RESULT',raw_id,index,row['reason'],'Q',quality['quality'],
+                      'plane',quality['plane_xy_m'],'net',quality['net_z_m'],flush=True)
+                (destination/'search.json').write_text(json.dumps(dict(status='RUNNING',protocol=protocol,
+                    rows=rows,candidates=candidates,seconds=time.monotonic()-started),indent=2)+'\n')
+        except BudgetExpired:
+            print('FORWARD_WITNESS_BUDGET',raw_id,flush=True);break
+    assert protocol['source_sha256']==source_hashes()
+    for name,expected in protocol['input_sha256'].items():assert sha(ROOT/name)==expected
+    report=dict(status='PASS',protocol=protocol,rows=rows,candidates=candidates,
+        candidate_count=len(candidates),seconds=time.monotonic()-started,ppo_updates=0,physics_status='NOT_RUN',
+        conclusion='Only full drive-preflight candidates; actual contact and legal return require normal-reset PhysX replay')
+    (destination/'search.json').write_text(json.dumps(report,indent=2)+'\n')
+    return report
+
+
 if __name__=='__main__':
-    parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('--workers',type=int,default=4);parser.add_argument('--stage',choices=['distribution','search','position-search','position-remaining','striker-search','return-witness','return-radius','summarize'],default='distribution')
+    parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('--workers',type=int,default=4);parser.add_argument('--stage',choices=['distribution','search','position-search','position-remaining','striker-search','return-witness','return-radius','forward-witness','summarize'],default='distribution')
+    parser.add_argument('--output',type=Path);parser.add_argument('--maximum-seconds',type=float,default=1800)
     args=parser.parse_args()
-    if args.stage=='return-radius':compare_return_radius()
+    if args.stage=='forward-witness':forward_witness_search(args.output,args.maximum_seconds)
+    elif args.stage=='return-radius':compare_return_radius()
     elif args.stage=='return-witness':return_witness_search()
     elif args.stage=='distribution':distribution(args.workers)
     elif args.stage=='striker-search':striker_search(args.workers)

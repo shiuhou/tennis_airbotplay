@@ -59,6 +59,93 @@ def return_teacher(state, *, config=None):
                 landing_time_s=landing['time_s'], net_time_s=net['time_s'], reason='valid')
 
 
+def validate_return_quality_config(cfg):
+    """Validate the explicit half-table research variant, not legacy C weights."""
+    if cfg.get('schema') != 'half-table-return-v1':
+        raise ValueError('Expected half-table-return-v1 reward configuration.')
+    for key in ('table_scale_m', 'net_scale_m', 'horizon_s', 'weight', 'legal_return'):
+        if not np.isfinite(cfg[key]) or cfg[key] <= 0:
+            raise ValueError(f'{key} must be finite and positive.')
+    if cfg['horizon_s'] > 10 or not np.isfinite(cfg['unsafe']) or cfg['unsafe'] >= 0:
+        raise ValueError('Invalid return-quality horizon or unsafe penalty.')
+    return {**cfg, **{key: float(cfg[key]) for key in
+                      ('table_scale_m', 'net_scale_m', 'horizon_s', 'weight', 'legal_return', 'unsafe')}}
+
+
+def half_table_quality(state, *, cfg, config=None):
+    """Score one measured release using counterfactual flight without collisions.
+
+    The infinite table-height plane supplies a continuous miss distance even for
+    backward, short, net-low and wide balls. This point is NOT an actual landing
+    forecast and never decides success. The caller owns the physical release
+    latch; the returned quality is an event amount, without another dt factor.
+    """
+    from scipy.integrate import solve_ivp
+    from .ball import drag_force, load_ball_config
+
+    q = validate_return_quality_config(cfg)
+    s = np.asarray(state, dtype=float)
+    if s.shape != (6,):
+        raise ValueError('Expected a six-dimensional release state.')
+    invalid = dict(valid=False, quality=0., plane_xy_m=None,
+                   plane_time_s=None, net_z_m=None, net_time_s=None,
+                   distance_to_half_table_m=None, crossing_side_error_m=None,
+                   net_deficit_m=None, crossed_before_plane=False)
+    if not np.isfinite(s).all():
+        return {**invalid, 'reason': 'nonfinite_state'}
+    c = load_ball_config() if config is None else config
+    surface = c['table_top_m'] + c['radius_m']
+    if s[0] >= 0:
+        return {**invalid, 'reason': 'not_before_net'}
+    if s[2] <= surface:
+        return {**invalid, 'reason': 'not_above_plane'}
+
+    def rhs(t, value):
+        return np.r_[value[3:], drag_force(value[3:], c) / c['mass_kg']
+                     + [0, 0, -c['gravity_m_s2']]]
+
+    def plane(t, value):
+        return value[2] - surface
+
+    plane.terminal, plane.direction = True, -1
+
+    def net(t, value):
+        return value[0]
+
+    net.direction = 1
+    flight = solve_ivp(rhs, (0., q['horizon_s']), s, method='DOP853',
+                       rtol=1e-9, atol=1e-11, max_step=.02, events=(plane, net))
+    if not flight.success:
+        return {**invalid, 'reason': 'integration_failed'}
+    if not len(flight.t_events[0]):
+        return {**invalid, 'reason': 'plane_beyond_horizon'}
+    point = flight.y_events[0][0][:2]
+    plane_time = float(flight.t_events[0][0])
+    crossed = bool(len(flight.t_events[1]))
+    if not np.isfinite(point).all():
+        return {**invalid, 'reason': 'nonfinite_prediction'}
+    half_length, half_width = np.asarray(c['table_size_m'][:2]) / 2
+    dx = max(0., -point[0], point[0] - half_length)
+    dy = max(0., abs(point[1]) - half_width)
+    distance = float(np.hypot(dx, dy))
+    net_z = net_time = None
+    side_error = 0.
+    deficit = c['net_height_m']
+    if crossed:
+        crossing = flight.y_events[1][0]
+        if not np.isfinite(crossing).all():
+            return {**invalid, 'reason': 'nonfinite_prediction'}
+        net_z, net_time = float(crossing[2]), float(flight.t_events[1][0])
+        side_error = float(max(0., abs(crossing[1]) - half_width))
+        deficit = max(0., surface + c['net_height_m'] - net_z)
+    defect = (distance + side_error) / q['table_scale_m'] + deficit / q['net_scale_m']
+    return dict(valid=True, reason='valid', quality=float(1 / (1 + defect)),
+                plane_xy_m=point.tolist(), plane_time_s=plane_time,
+                net_z_m=net_z, net_time_s=net_time,
+                distance_to_half_table_m=distance, crossing_side_error_m=side_error,
+                net_deficit_m=float(deficit), crossed_before_plane=crossed)
+
+
 def guidance_rewards(tcp, teacher, returned=None, *, dt=1/48, cfg=None):
     """Raw, weighted and total components; event caller must enforce once-only.
 

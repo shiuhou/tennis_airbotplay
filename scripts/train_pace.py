@@ -35,7 +35,7 @@ def predictor_mode(group):
     if group in ('E','E-online'):return 'online'
     if group=='E-frozen':return 'frozen'
     if group=='E-mean':return 'mean'
-    if group in ('A','B','C','D'):return 'none'
+    if group in ('A','B','C','D','R'):return 'none'
     raise ValueError('Unknown PACE group: '+str(group))
 
 
@@ -564,12 +564,707 @@ def run(device,num_envs,mode,destination,learning_rate=None,serve_y_half_range_m
                 **predictor_metadata(env),**experiment_metadata)
 
 
-def reevaluate(device,num_envs,source,destination,serve_bank=None,frozen_predictor=None,mean_predictor=None):
+def load_return_parent(source,seeds=None):
+    """Verify and load immutable last R checkpoints without creating a policy."""
+    import io
+    from pace_m7 import source_hashes
+    source=Path(source).resolve();inputs={}
+    def read(path):
+        data=path.read_bytes();inputs[str(path.resolve())]=hashlib.sha256(data).hexdigest()
+        return data
+    parent=json.loads(read(source/'protocol.json'));completed=json.loads(read(source/'results.json'))
+    if (parent['schema']!='airbot-return-study-v1' or parent['group']!='R'
+            or parent['actor_dim']!=115 or parent['critic_dim']!=200
+            or parent['checkpoint_selection']!='last' or completed['status']!='PASS'
+            or completed['source_sha256']!=parent['source_sha256']):
+        raise ValueError('Expected a completed fixed-last R study')
+    declared=parent['study']['seeds'];seeds=declared if seeds is None else seeds
+    if (not seeds or len(set(seeds))!=len(seeds) or any(s not in declared for s in seeds)
+            or [r['seed'] for r in completed['runs']]!=declared):
+        raise ValueError('R parent seed records differ')
+    allowed_changes={'scripts/train_pace.py','scripts/run_airbot.py'}
+    expected=set(source_hashes())|allowed_changes|{'src/airbot_tt/pace_bc.py',
+        'src/airbot_tt/pace_ppo.py','src/airbot_tt/ball.py','tests/pace_bank.py','tests/pace_motion.py'}
+    if not expected.issubset(parent['source_sha256']):
+        raise ValueError('R parent is missing required source provenance')
+    current={name:hashlib.sha256((ROOT/name).read_bytes()).hexdigest() for name in parent['source_sha256']}
+    changed=[name for name,old in parent['source_sha256'].items() if current[name]!=old]
+    if set(changed)-allowed_changes:
+        raise ValueError('R parent changed protected sources: '+', '.join(sorted(set(changed)-allowed_changes)))
+    mappings=[dict(path=name,historical_sha256=old,current_sha256=current[name],
+                   reason='R runner/CLI entry-point extension' if name in changed else 'Unchanged')
+              for name,old in parent['source_sha256'].items()]
+    checkpoints=[]
+    for seed in seeds:
+        trial=source/f'R_{seed}';old=json.loads(read(trial/'result.json'));data=read(trial/'policy.pt')
+        checkpoint=torch.load(io.BytesIO(data),map_location='cpu',weights_only=False)
+        summary=next(r for r in completed['runs'] if r['seed']==seed)
+        if (old['status']!='PASS' or old['seed']!=seed or any(old.get(k)!=v for k,v in summary.items())
+                or old['checkpoint_sha256']!=hashlib.sha256(data).hexdigest()
+                or old['source_sha256']!=parent['source_sha256']
+                or checkpoint['source_sha256']!=parent['source_sha256']
+                or checkpoint['protocol_sha256']!=inputs[str(source/'protocol.json')]
+                or checkpoint['cfg']!=parent['cfg'] or checkpoint['seed']!=seed or checkpoint['group']!='R'
+                or checkpoint['actor_dim']!=115 or checkpoint['critic_dim']!=200
+                or checkpoint['total_ppo_transitions']!=old['total_ppo_transitions']):
+            raise ValueError('R parent checkpoint/result/protocol mismatch')
+        checkpoints.append((seed,checkpoint,old))
+    provenance=dict(directory=str(source),protocol_sha256=inputs[str(source/'protocol.json')],
+        results_sha256=inputs[str(source/'results.json')],input_sha256=inputs,
+        source_sha256=current,historical_to_current=mappings,
+        policy_sha256={str(seed):old['checkpoint_sha256'] for seed,_,old in checkpoints})
+    return dict(protocol=parent,completed=completed,checkpoints=checkpoints,provenance=provenance)
+
+
+def validate_return_continuation(study,cfg):
+    """Only the declared .10 -> .03 noise transition, with equal raw anchor."""
+    import copy
+    spec=study['continuation']
+    if spec.get('schema')!='airbot-return-lower-noise-v1':
+        raise ValueError('Unknown R continuation contract')
+    # Verify the complete parent/hash mapping even when this execution finishes
+    # only the seeds that an interrupted batch never started.
+    loaded=load_return_parent(ROOT/spec['directory'])
+    parent=loaded['protocol'];provenance=loaded['provenance'];old=parent['cfg']
+    expected=copy.deepcopy(old);expected['ppo'].update(init_std=.03,anchor_coef=.0018)
+    if (any(spec.get(k)!=provenance[k] for k in ('protocol_sha256','results_sha256','policy_sha256'))
+            or old['ppo']['init_std']!=.1 or old['ppo']['anchor_coef']!=.02 or cfg!=expected
+            or not np.isclose(cfg['ppo']['anchor_coef']/cfg['ppo']['init_std']**2,
+                              old['ppo']['anchor_coef']/old['ppo']['init_std']**2,rtol=0,atol=1e-12)
+            or not study['seeds'] or len(set(study['seeds']))!=len(study['seeds'])
+            or not set(study['seeds']).issubset(parent['study']['seeds'])
+            or any(study.get(k)!=parent['study'].get(k) for k in
+                   ('num_envs','serve_bank','synthetic_serve','evaluation','actor_initialization'))):
+        raise ValueError('R continuation must retain the parent and change only declared noise/anchor scaling')
+    provenance.update(schema=spec['schema'],parent_cfg=old,
+        parent_seeds=parent['study']['seeds'],selected_seeds=study['seeds'],
+        partial_seed_batch=set(study['seeds'])!=set(parent['study']['seeds']),
+        changes=dict(init_std=[.1,.03],anchor_coef=[.02,.0018]),
+        optimizer='Fresh PPO Adam after critic-only warmup; parent optimizer is not loaded',
+        causal_scope='Lower-noise continuation with renewed Critic warmup and optimizer restart, not pure noise isolation')
+    return loaded
+
+
+def validate_return_replay(actual,expected):
+    """Require the full ordered set of ball identities and outcome classes.
+
+    Synthetic serves are selected by evaluation seed, batch and env slot;
+    ``serve`` counts resets across the environment's lifetime, not ball identity.
+    Continuous simulation values remain diagnostics: cross-process floating-point
+    equality is not the continuation capability contract.
+    """
+    rows,old=actual['episodes'],expected['episodes']
+    signature=lambda r:(r.get('raw_id'),r['env'],r.get('initial_state'),r['hit'],
+                        r['outcome'],r['net_touched'],r['target_success'])
+    if (actual['event_rules']!=expected['event_rules']
+            or actual['total']!=expected['total'] or len(rows)!=actual['total']
+            or len(old)!=expected['total'] or [signature(r) for r in rows]!=[signature(r) for r in old]):
+        raise RuntimeError('R continuation initial behavior differs from the complete parent final evaluation')
+    landing_deltas=[float(np.linalg.norm(np.asarray(a['landing_xy_m'])-b['landing_xy_m']))
+                    for a,b in zip(rows,old) if a['landing_xy_m'] is not None and b['landing_xy_m'] is not None]
+    without_counter=lambda r:{k:v for k,v in r.items() if k!='serve'}
+    return dict(status='PASS',episodes=len(rows),
+        scope='Full denominator, ordered ball identity and hit/outcome/net/target classifications',
+        max_landing_delta_m=max(landing_deltas,default=None),landing_comparisons=len(landing_deltas),
+        records_equal_except_reset_counter=all(without_counter(a)==without_counter(b) for a,b in zip(rows,old)),
+        numerical_bitwise_replay_required=False)
+
+
+def train_return(device, study_path, destination):
+    """Bounded return-study batches on a named bank or synthetic curriculum.
+
+    This is a new experiment contract. Historical A--E gates and the legacy BC
+    loader stay strict; the transfer helper verifies historical artifact identity
+    and the initial replay checks its behavior with the current reward branch.
+    """
+    import copy
+    from collections import Counter
+    from airbot_tt.pace_env import PaceEnv
+    from airbot_tt.pace_serves import FixedServeBank
+    from airbot_tt.pace_bc import (validate_research_initialization, load_research_actor,
+                                  validate_m74_actor_transfer, load_m74_actor)
+    from pace_bank import evaluate_bank
+    from pace_m7 import source_hashes
+
+    ActorCritic, _ = original_ppo()
+    from airbot_tt.pace_ppo import ReturnPPO, complete_episode_returns, warmup_critic
+    study_path = Path(study_path).resolve()
+    study = json.loads(study_path.read_text())
+    if study.get('schema') != 'airbot-return-study-v1' or study['checkpoint_selection'] != 'last':
+        raise ValueError('Expected a named return study with fixed-last checkpoint selection')
+    n, iterations = study['num_envs'], study['iterations']
+    if (n != 16 or not study['seeds'] or len(set(study['seeds'])) != len(study['seeds'])
+            or any(s not in (7101,7102,7103) for s in study['seeds'])
+            or iterations < 1 or study['evaluation_interval'] < 1 or study['maximum_seconds_per_seed'] <= 0):
+        raise ValueError('Invalid bounded return-study budget')
+    bank_path = ROOT/study['serve_bank'] if study.get('serve_bank') else None
+    bank = FixedServeBank(bank_path) if bank_path else None
+    synthetic = study.get('synthetic_serve')
+    if bank is not None:
+        if synthetic is not None:raise ValueError('Choose one explicit serve distribution')
+        actor_directory = ROOT/study['actor_initialization']
+        transfer = validate_research_initialization(actor_directory, bank.sha256)
+    else:
+        if synthetic != dict(z_m=2.3,y_half_range_m=.015):
+            raise ValueError('The initial synthetic curriculum must use the verified M7 active-interception distribution')
+        if study.get('evaluation') != dict(seed=7511,episodes=32):
+            raise ValueError('Synthetic first-stage development uses the known 7511 set, not final testing')
+        actor_directory = None
+        transfer = validate_m74_actor_transfer(study['actor_initialization'])
+    cfg = json.loads((ROOT/'configs/pace_rl.json').read_text())
+    # All physical/control/observation fields must still match the old BC task.
+    historical = transfer['historical_cfg']
+    for key, value in cfg.items():
+        if key not in ('ppo','reward','schema','scope','smoke_max_s','seeds','diagnostic_iterations') and historical.get(key) != value:
+            raise ValueError('Research transfer changes a protected environment field: '+key)
+    cfg['ppo'].update(study['ppo'])
+    cfg.update(return_quality=study['return_quality'])
+    if bank is not None:
+        cfg.update(serve_bank_sha256=bank.sha256,serve_bank_manifest=bank.manifest)
+    else:
+        cfg.update(serve_z_m=synthetic['z_m'],serve_y_half_range_m=synthetic['y_half_range_m'])
+    p = cfg['ppo']
+    if p['steps'] < 1 or p['steps']*n % p['minibatches']:
+        raise ValueError('Rollout must be divisible into complete minibatches')
+    continuation=validate_return_continuation(study,cfg) if study.get('continuation') else None
+    destination = Path(destination)
+    destination.mkdir(parents=True, exist_ok=False)
+
+    def hashes():
+        result = source_hashes()
+        for path in ('scripts/train_pace.py','scripts/run_airbot.py','src/airbot_tt/pace_bc.py',
+                     'src/airbot_tt/pace_ppo.py','src/airbot_tt/ball.py','tests/pace_bank.py','tests/pace_motion.py'):
+            result[path] = hashlib.sha256((ROOT/path).read_bytes()).hexdigest()
+        result[str(study_path)] = hashlib.sha256(study_path.read_bytes()).hexdigest()
+        return result
+
+    before_hashes = hashes()
+    protocol = dict(schema=study['schema'], study=study, cfg=cfg, source_sha256=before_hashes,
+        actor_transfer=transfer, serve_bank_sha256=bank.sha256 if bank else None, group='R', actor_dim=115,
+        critic_dim=200, event_rules='rally_net_contact_v2', heldout_final_test=False,
+        checkpoint_selection='last', training_transitions_per_seed=iterations*n*p['steps'],
+        warmup_transitions_per_seed=n*study['critic_warmup']['steps'],
+        evaluation_note=('Five known train serves.' if bank else 'Known synthetic development seed 7511, 32 serves; not held-out.')+' Evaluation interrupts training at rollout boundaries; the next stream is explicitly reseeded.',
+        resume_semantics='Statistical resume from reset; no PhysX state or partial rollout continuation')
+    partial_seed_batch=bool(continuation and continuation['provenance']['partial_seed_batch'])
+    protocol['partial_seed_batch']=partial_seed_batch
+    if continuation is not None:protocol['continuation']=continuation['provenance']
+
+    def write_json(path, value):
+        temporary = path.with_suffix('.tmp')
+        temporary.write_text(json.dumps(value, indent=2, allow_nan=False)+'\n')
+        temporary.replace(path)
+
+    write_json(destination/'protocol.json', protocol)
+    protocol_sha = hashlib.sha256((destination/'protocol.json').read_bytes()).hexdigest()
+    env = PaceEnv(n,device,group='R',serve_bank=bank_path,return_quality=study['return_quality'],
+                  serve_z_m=synthetic['z_m'] if synthetic else None,
+                  serve_y_half_range_m=synthetic['y_half_range_m'] if synthetic else None)
+    env.cfg = copy.deepcopy(cfg)
+    torch.set_num_threads(1)
+    clock = time.monotonic()
+    results = []
+
+    def reset_training(seed, iteration=0):
+        stream_seed = seed if iteration == 0 else int(np.random.SeedSequence([seed,iteration,917]).generate_state(1)[0])
+        if bank is not None:env.seed_bank(stream_seed)
+        else:env.rng=[np.random.default_rng(np.random.SeedSequence([stream_seed,i])) for i in range(n)]
+        env.serve_id.zero_()
+        env.reset(env.ids)
+        return env.observations()
+
+    def assess(policy, capture=False):
+        cpu_rng, cuda_rng = torch.get_rng_state(), torch.cuda.get_rng_state_all()
+        try:
+            if bank is not None:return evaluate_bank(env,policy,capture=capture)
+            return evaluate(env,policy,study['evaluation']['seed'],study['evaluation']['episodes'])
+        finally:
+            torch.set_rng_state(cpu_rng)
+            torch.cuda.set_rng_state_all(cuda_rng)
+
+    def metrics(evaluation):
+        rows = evaluation['episodes']
+        return dict(total=len(rows), hits=sum(r['hit'] for r in rows),
+                    legal=sum(r['outcome']=='legal_return' for r in rows),
+                    targets=sum(r['target_success'] for r in rows),
+                    outcomes=dict(Counter(r['outcome'] for r in rows)),
+                    mean_quality=float(np.mean([r.get('return_guidance',0.) for r in rows])))
+
+    for seed in study['seeds']:
+        trial = destination/f'R_{seed}'
+        trial.mkdir()
+        started = time.monotonic()
+        torch.manual_seed(seed)
+        torch.cuda.manual_seed_all(seed)
+        policy = ActorCritic(115,200,6,actor_hidden_dims=p['hidden'],critic_hidden_dims=p['hidden'],
+                            activation='elu',init_noise_std=historical['ppo']['init_std']).to(device)
+        provenance = (load_research_actor(policy,actor_directory,seed,transfer) if bank else
+                      load_m74_actor(policy,study['actor_initialization'],seed,transfer))
+        reference_actor = copy.deepcopy(policy.actor).eval().requires_grad_(False)
+        with torch.no_grad():
+            policy.std.fill_(p['init_std'])
+        policy.std.requires_grad_(False)
+        previous_iteration = previous_transitions = 0
+        resumed = None
+        parent_record=None
+        continuation_provenance=None
+        if continuation is not None:
+            _,parent_checkpoint,parent_record=next(row for row in continuation['checkpoints'] if row[0]==seed)
+            policy.load_state_dict(parent_checkpoint['policy'])
+            reference_actor.load_state_dict(parent_checkpoint['reference_actor'])
+            provenance=parent_checkpoint['actor_initialization']
+            with torch.no_grad():policy.std.fill_(p['init_std'])
+            previous_iteration=parent_checkpoint['iteration']
+            previous_transitions=parent_checkpoint['total_ppo_transitions']
+            torch.set_rng_state(parent_checkpoint['torch_rng'].cpu())
+            torch.cuda.set_rng_state_all([s.cpu() for s in parent_checkpoint['cuda_rng']])
+            continuation_provenance=dict(schema=study['continuation']['schema'],
+                directory=continuation['provenance']['directory'],
+                protocol_sha256=continuation['provenance']['protocol_sha256'],
+                results_sha256=continuation['provenance']['results_sha256'],
+                checkpoint_sha256=parent_record['checkpoint_sha256'],
+                parent_iteration=previous_iteration,parent_ppo_transitions=previous_transitions)
+        if study.get('resume_directory'):
+            resume_path = ROOT/study['resume_directory']/f'R_{seed}'/'policy.pt'
+            resumed = torch.load(resume_path,map_location=device,weights_only=False)
+            old_sources = {k:v for k,v in resumed['source_sha256'].items() if not Path(k).is_absolute()}
+            current_sources = {k:v for k,v in before_hashes.items() if not Path(k).is_absolute()}
+            if resumed['cfg'] != cfg or resumed['seed'] != seed or old_sources != current_sources:
+                raise ValueError('Resume requires matching policy/config/source; create an explicit new candidate for changes')
+            policy.load_state_dict(resumed['policy'])
+            reference_actor.load_state_dict(resumed['reference_actor'])
+            previous_iteration = resumed['iteration']
+            previous_transitions = resumed['total_ppo_transitions']
+            torch.set_rng_state(resumed['torch_rng'].cpu())
+            torch.cuda.set_rng_state_all([s.cpu() for s in resumed['cuda_rng']])
+            continuation_provenance=resumed.get('continuation')
+        initial = assess(policy, capture=True)
+        write_json(trial/'initial_evaluation.json', initial)
+        if resumed is None:
+            if continuation is not None:
+                continuation_provenance['initial_replay']=validate_return_replay(initial,parent_record['evaluation'])
+            elif bank is not None:
+                old_rows = json.loads((actor_directory/f'bc_{seed}.json').read_text())['evaluation']['episodes']
+                if [(r['raw_id'],r['hit'],r['outcome']) for r in initial['episodes']] != [(r['raw_id'],r['hit'],r['outcome']) for r in old_rows]:
+                    raise RuntimeError('BC initial behavior differs from the verified historical five serves')
+            else:
+                old_rows=transfer['historical_evaluations'][str(seed)]['episodes']
+                if [(r['env'],r['hit'],r['outcome']) for r in initial['episodes'][:len(old_rows)]] != [(r['env'],r['hit'],r['outcome']) for r in old_rows]:
+                    raise RuntimeError('A Actor initial behavior differs from the verified historical synthetic serves')
+        torch.save(dict(policy=policy.state_dict(),cfg=cfg,seed=seed,group='R',
+                        actor_initialization=provenance,source_sha256=before_hashes,
+                        continuation=continuation_provenance),trial/'initial.pt')
+        obs, critic = reset_training(seed, previous_iteration)
+        warmup = dict(status='NOT_RUN', reason='resume', transitions=0)
+        if resumed is None:
+            w = study['critic_warmup']
+            critic_rows, rewards, dones, truncated = [], [], [], []
+            warmup_episodes = []
+            with torch.no_grad():
+                for _ in range(w['steps']):
+                    critic_rows.append(critic.clone())
+                    action = policy.act(obs)
+                    obs,critic,reward,done,info = env.step(action)
+                    rewards.append(reward.clone());dones.append(done.clone());truncated.append(info['truncated'].clone())
+                    warmup_episodes.extend(info['episodes'])
+            returns, valid = complete_episode_returns(torch.stack(rewards),torch.stack(dones),torch.stack(truncated),p['gamma'])
+            warmup = warmup_critic(policy,torch.stack(critic_rows),returns,valid,
+                epochs=w['epochs'],learning_rate=w['learning_rate'],minibatches=w['minibatches'])
+            warmup.update(status='PASS',transitions=n*w['steps'],episodes=warmup_episodes)
+            write_json(trial/'warmup.json',warmup)
+            obs,critic = reset_training(seed,previous_iteration)
+        algo = ReturnPPO(policy,reference_actor,fixed_std=p['init_std'],anchor_coef=p['anchor_coef'],
+            kl_stop=p['kl_stop'],kl_abort=p['kl_abort'],num_learning_epochs=p['epochs'],
+            num_mini_batches=p['minibatches'],clip_param=p['clip'],gamma=p['gamma'],lam=p['lambda'],
+            learning_rate=p['learning_rate'],device=device)
+        if resumed is not None:
+            algo.optimizer.load_state_dict(resumed['optimizer'])
+        elif algo.optimizer.state:
+            raise RuntimeError('Post-warmup PPO optimizer must start fresh')
+        algo.init_storage('rl',n,p['steps'],[115],[200],[6])
+        history, evaluations = [], []
+        outcomes = Counter()
+        total_hits = completed = interrupted = 0
+        stop_reason = 'batch_budget'
+
+        def save_checkpoint(iteration):
+            temporary = trial/'policy.tmp'
+            torch.save(dict(policy=policy.state_dict(),optimizer=algo.optimizer.state_dict(),
+                reference_actor=algo.reference_actor.state_dict(),cfg=cfg,seed=seed,group='R',actor_dim=115,critic_dim=200,
+                iteration=previous_iteration+iteration,total_ppo_transitions=previous_transitions+iteration*n*p['steps'],
+                source_sha256=before_hashes,protocol_sha256=protocol_sha,actor_initialization=provenance,
+                continuation=continuation_provenance,
+                torch_rng=torch.get_rng_state(),cuda_rng=torch.cuda.get_rng_state_all()),temporary)
+            temporary.replace(trial/'policy.pt')
+
+        for iteration in range(1,iterations+1):
+            if time.monotonic()-started > study['maximum_seconds_per_seed']:
+                stop_reason='wall_time_budget'
+                break
+            masks=[];batch_episodes=[];clips=gap=tracking=0.;t0=time.monotonic()
+            with torch.no_grad():
+                for _ in range(p['steps']):
+                    actions=algo.act(obs,critic)
+                    clips+=float((actions.abs()>1).float().mean())
+                    obs,critic,reward,done,info=env.step(actions)
+                    masks.append(info['prehit'].clone())
+                    corrected=bootstrap_timeout(reward,policy.evaluate(info['terminal_critic']),info['truncated'],p['gamma'])
+                    algo.process_env_step(corrected,done,{})
+                    batch_episodes.extend(info['episodes'])
+                    gap+=float((info['q_request']-info['q_applied']).abs().mean())
+                    tracking+=float((info['q_measured']-info['q_applied']).square().mean().sqrt())
+                algo.compute_returns(critic)
+            losses=algo.update(torch.stack(masks))
+            losses['reference_raw_shift']=losses['bc_mean_shift_std']*p['init_std']
+            completed+=len(batch_episodes);total_hits+=sum(r['hit'] for r in batch_episodes)
+            outcomes.update(r['outcome'] for r in batch_episodes)
+            assess_now=iteration%study['evaluation_interval']==0 or iteration==iterations or losses['candidate_stop']
+            if assess_now:interrupted+=int(((env.elapsed>0)&(env.events.outcome==0)).sum())
+            row=dict(iteration=previous_iteration+iteration,transitions=previous_transitions+iteration*n*p['steps'],
+                losses=losses,completed_episodes=completed,training_hit_rate=total_hits/max(1,completed),
+                training_legal_rate=outcomes['legal_return']/max(1,completed),outcomes=dict(outcomes),
+                interrupted_training_episodes=interrupted,
+                action_clip_fraction=clips/p['steps'],request_applied_gap_rad=gap/p['steps'],
+                tracking_rmse_rad=tracking/p['steps'],iteration_s=time.monotonic()-t0,
+                batch_mean_quality=float(np.mean([r.get('return_guidance',0.) for r in batch_episodes])) if batch_episodes else None)
+            history.append(row)
+            with (trial/'learning.jsonl').open('a') as out:
+                out.write(json.dumps(row,allow_nan=False)+'\n')
+            with (trial/'episodes.jsonl').open('a') as out:
+                for episode in batch_episodes:out.write(json.dumps(episode,allow_nan=False)+'\n')
+            if losses['candidate_stop']:
+                stop_reason='kl_abort'
+            if assess_now:
+                save_checkpoint(iteration)
+                evaluation=assess(policy)
+                item=dict(iteration=previous_iteration+iteration,metrics=metrics(evaluation),evaluation=evaluation)
+                evaluations.append(item)
+                write_json(trial/'development.json',evaluations)
+                print(json.dumps(dict(seed=seed,iteration=row['iteration'],development=item['metrics'],
+                    training_hit_rate=row['training_hit_rate'],training_legal_rate=row['training_legal_rate'],
+                    kl=losses['kl'],seconds=time.monotonic()-started)),flush=True)
+                obs,critic=reset_training(seed,previous_iteration+iteration)
+            if losses['candidate_stop']:break
+        actual_iterations=len(history)
+        save_checkpoint(actual_iterations)
+        interrupted+=int(((env.elapsed>0)&(env.events.outcome==0)).sum())
+        evaluation=assess(policy,capture=True)
+        saved=torch.load(trial/'policy.pt',map_location=device,weights_only=False)
+        reloaded=copy.deepcopy(policy);reloaded.load_state_dict(saved['policy'])
+        replay=assess(reloaded)
+        if [(r.get('raw_id'),r['env'],r['hit'],r['outcome']) for r in evaluation['episodes']] != [(r.get('raw_id'),r['env'],r['hit'],r['outcome']) for r in replay['episodes']]:
+            raise RuntimeError('Final checkpoint reload changed outcomes')
+        result=dict(status='PASS',seed=seed,stop_reason=stop_reason,iterations=actual_iterations,
+            ppo_transitions=actual_iterations*n*p['steps'],total_ppo_transitions=previous_transitions+actual_iterations*n*p['steps'],
+            warmup_transitions=warmup['transitions'],initial_metrics=metrics(initial),final_metrics=metrics(evaluation),
+            evaluation=evaluation,replay_evaluation=replay,training_outcomes=dict(outcomes),training_hits=total_hits,
+            completed_training_episodes=completed,seconds=time.monotonic()-started,
+            interrupted_training_episodes=interrupted,
+            continuation=continuation_provenance,
+            checkpoint_sha256=hashlib.sha256((trial/'policy.pt').read_bytes()).hexdigest(),
+            source_sha256=before_hashes,scientific_conclusion='Development only; final goal not evaluated')
+        write_json(trial/'result.json',result)
+        results.append({k:v for k,v in result.items() if k not in ('evaluation','replay_evaluation','source_sha256')})
+        write_json(destination/'results.json',dict(status='RUNNING',runs=results,seconds=time.monotonic()-clock,
+                                                  partial_seed_batch=partial_seed_batch))
+    if hashes()!=before_hashes:raise RuntimeError('Source changed during return-study training')
+    if continuation is not None and any(hashlib.sha256(Path(name).read_bytes()).hexdigest()!=digest
+            for name,digest in continuation['provenance']['input_sha256'].items()):
+        raise RuntimeError('R continuation parent inputs changed during training')
+    result=dict(status='PASS',runs=results,seconds=time.monotonic()-clock,source_sha256=before_hashes,
+                partial_seed_batch=partial_seed_batch,
+                total_training_transitions=sum(r['ppo_transitions']+r['warmup_transitions'] for r in results),
+                scope='Completed bounded development batch, not completion of the long-term capability goal')
+    write_json(destination/'results.json',result)
+    return result
+
+
+def reevaluate_return(device,num_envs,source,destination,study_path=None):
+    """Read-only mean/sampled evaluation of a completed R study's last weights."""
+    import copy
+    from collections import Counter
+    from airbot_tt.pace_env import PaceEnv
+    from airbot_tt.pace_serves import FixedServeBank
+    from pace_bank import evaluate_bank
+    source=Path(source).resolve();destination=Path(destination)
+    study_bytes=Path(study_path).read_bytes() if study_path is not None else None
+    study=json.loads(study_bytes) if study_bytes is not None else None
+    loaded=load_return_parent(source,study['seeds'] if study is not None else None)
+    parent=loaded['protocol'];proof=loaded['provenance'];inputs=dict(proof['input_sha256'])
+    checkpoints=loaded['checkpoints'];current=proof['source_sha256'];mappings=proof['historical_to_current']
+    if study_bytes is not None:
+        inputs[str(Path(study_path).resolve())]=hashlib.sha256(study_bytes).hexdigest()
+    training=parent['study'];cfg=parent['cfg'];p=cfg['ppo']
+    if num_envs!=training['num_envs']:
+        raise ValueError('R evaluation must retain the parent environment count and seed records')
+    bank_path=ROOT/training['serve_bank'] if training.get('serve_bank') else None
+    bank=FixedServeBank(bank_path) if bank_path else None
+    if bank and (bank.sha256!=parent['serve_bank_sha256'] or bank.manifest!=cfg['serve_bank_manifest']):
+        raise ValueError('R parent serve bank changed')
+    prior_evaluation=training.get('evaluation',{})
+    if study_path is None:
+        study=dict(schema='airbot-return-evaluation-v1',seeds=training['seeds'],modes=['mean'],
+                   episodes=len(bank.rows) if bank else prior_evaluation['episodes'],
+                   evaluation_seed=prior_evaluation.get('seed',7511),
+                   sampling_std=p['init_std'],sampling_seed=8313)
+    if (study.get('schema')!='airbot-return-evaluation-v1' or not study['seeds']
+            or len(set(study['seeds']))!=len(study['seeds'])
+            or any(s not in training['seeds'] for s in study['seeds'])
+            or not study['modes'] or len(set(study['modes']))!=len(study['modes'])
+            or any(m not in ('mean','sample') for m in study['modes'])
+            or not isinstance(study['episodes'],int) or study['episodes']<1
+            or not isinstance(study['evaluation_seed'],int)
+            or not isinstance(study['sampling_seed'],int) or study['sampling_seed']<0
+            or study['sampling_std']!=p['init_std']):
+        raise ValueError('Invalid R evaluation: sample mode must retain the checkpoint noise')
+    if ((bank and study['episodes']!=len(bank.rows))
+            or (bank is None and study['episodes']%num_envs)):
+        raise ValueError('R evaluation requires the full bank or complete synthetic environment batches')
+    def hashes():
+        return {name:hashlib.sha256((ROOT/name).read_bytes()).hexdigest() for name in parent['source_sha256']}
+    destination.mkdir(parents=True,exist_ok=False)
+    def save(path,value):
+        temporary=path.with_suffix('.tmp')
+        temporary.write_text(json.dumps(value,indent=2,allow_nan=False)+'\n');temporary.replace(path)
+    protocol=dict(schema=study['schema'],study=study,source_directory=str(source),
+        parent_protocol_sha256=inputs[str(source/'protocol.json')],cfg=cfg,
+        historical_to_current=mappings,source_sha256=current,input_sha256=inputs,
+        scope='Read-only last-checkpoint development evaluation; no optimizer or training',
+        heldout_final_test=False,sampling_note='Fixed checkpoint Gaussian std; independently reset identical serves for every mode')
+    save(destination/'protocol.json',protocol)
+    ActorCritic,_=original_ppo()
+    env=PaceEnv(num_envs,device,group='R',serve_bank=bank_path,return_quality=cfg['return_quality'],
+                serve_z_m=cfg.get('serve_z_m'),serve_y_half_range_m=cfg.get('serve_y_half_range_m'))
+    env.cfg=copy.deepcopy(cfg);torch.set_num_threads(1)
+    if env.events.rules!=parent['event_rules']:
+        raise ValueError('R evaluation event rules differ from the parent')
+    started=time.monotonic();runs=[]
+    class SampledPolicy:
+        def __init__(self,policy):self.policy=policy
+        def act_inference(self,obs):return self.policy.act(obs)
+    for seed,checkpoint,old in checkpoints:
+        policy=ActorCritic(115,200,6,actor_hidden_dims=p['hidden'],critic_hidden_dims=p['hidden'],
+                           activation='elu',init_noise_std=p['init_std']).to(device)
+        policy.load_state_dict(checkpoint['policy']);policy.eval();policy.requires_grad_(False)
+        if not torch.allclose(policy.std,torch.full_like(policy.std,study['sampling_std']),atol=1e-7,rtol=0):
+            raise ValueError('R checkpoint exploration std differs from its configuration')
+        paired_states=None
+        for mode in study['modes']:
+            initial_states={};original_reset=env.reset
+            def record_reset(ids,*args,**kwargs):
+                result=original_reset(ids,*args,**kwargs)
+                selected=torch.as_tensor(ids,dtype=torch.long,device=env.device)
+                states=env.state()[selected].cpu().tolist()
+                for index,state in zip(selected.cpu().tolist(),states):
+                    initial_states[(index,int(env.serve_id[index]))]=state
+                return result
+            env.reset=record_reset
+            torch.manual_seed(study['sampling_seed']);torch.cuda.manual_seed_all(study['sampling_seed'])
+            evaluation_started=time.monotonic()
+            try:
+                inference=policy if mode=='mean' else SampledPolicy(policy)
+                evaluation=(evaluate_bank(env,inference,capture=False) if bank else
+                            evaluate(env,inference,study['evaluation_seed'],study['episodes']))
+            finally:
+                env.reset=original_reset
+            rows=evaluation['episodes']
+            if len(rows)!=study['episodes']:
+                raise RuntimeError('R evaluation denominator differs from its declared budget')
+            for row in rows:row['initial_state']=initial_states[(row['env'],row['serve'])]
+            states=[row['initial_state'] for row in rows]
+            if paired_states is not None and states!=paired_states:
+                raise RuntimeError('Mean and sampled R evaluations used different initial ball states')
+            paired_states=states
+            if any(not torch.equal(value.detach().cpu(),checkpoint['policy'][key])
+                   for key,value in policy.state_dict().items()):
+                raise RuntimeError('Read-only R evaluation changed policy parameters')
+            metrics=dict(total=len(rows),hits=sum(r['hit'] for r in rows),
+                legal=sum(r['outcome']=='legal_return' for r in rows),targets=sum(r['target_success'] for r in rows),
+                outcomes=dict(Counter(r['outcome'] for r in rows)),
+                mean_reward=float(np.mean([r['reward'] for r in rows])),
+                mean_quality=float(np.mean([r.get('return_guidance',0.) for r in rows])))
+            row=dict(seed=seed,mode=mode,iteration=checkpoint['iteration'],
+                checkpoint_sha256=old['checkpoint_sha256'],parent_protocol_sha256=protocol['parent_protocol_sha256'],
+                metrics=metrics,evaluation=evaluation,seconds=time.monotonic()-evaluation_started,
+                historical_mean_metrics=old['final_metrics'],policy_unchanged=True)
+            runs.append(row);save(destination/f'R_{seed}_{mode}.json',row)
+            print('REEVALUATE_RETURN',seed,mode,json.dumps(metrics),flush=True)
+    if hashes()!=current or any(hashlib.sha256(Path(name).read_bytes()).hexdigest()!=digest for name,digest in inputs.items()):
+        raise RuntimeError('R evaluation inputs changed during execution')
+    report=dict(status='PASS',scope=protocol['scope'],source_directory=str(source),study=study,
+        source_sha256=current,historical_to_current=mappings,input_sha256=inputs,
+        runs=runs,seconds=time.monotonic()-started,total_scored_episodes=sum(r['metrics']['total'] for r in runs),
+        ppo_updates=0,predictor_updates=0,optimizer_constructed=False,heldout_final_test=False)
+    save(destination/'results.json',report)
+    return report
+
+
+def reevaluate_dynamic(device,num_envs,source,destination,study_path):
+    """Compare historical BC Actors and one fixed action sequence on all course rows."""
+    from collections import Counter
+    from airbot_tt.pace_bc import (sha256,bc_source_hashes,
+        validate_research_initialization,load_research_actor)
+    from airbot_tt.pace_env import PaceEnv
+    from airbot_tt.pace_serves import DynamicServeBank
+    from pace_bank import evaluate_bank
+    from pace_m7 import source_hashes
+    source=Path(source).resolve();destination=Path(destination)
+    study_path=Path(study_path).resolve();study=json.loads(study_path.read_text())
+    if (study.get('schema')!='airbot-dynamic-evaluation-v1' or study.get('seeds')!=[7101,7102,7103]
+            or study.get('stage')!='slow101' or study.get('episodes_per_policy')!=101
+            or num_envs!=16 or not np.isfinite(study.get('maximum_seconds',0))
+            or study['maximum_seconds']<=0):
+        raise ValueError('Dynamic baseline requires three BC seeds, slow101, 16 environments and a positive time budget')
+    manifest_path=(ROOT/study['manifest']).resolve()
+    witness=(ROOT/study['witness_directory']).resolve()
+    bank=DynamicServeBank(manifest_path,stage=study['stage'])
+    if len(bank.rows)!=study['episodes_per_policy']:
+        raise ValueError('Dynamic evaluation budget differs from declared course membership')
+    witness_protocol_path=witness/'noise_witness_protocol.json'
+    witness_report_path=witness/'noise_witness.json';witness_data_path=witness/'noise_witness.pt'
+    witness_protocol=json.loads(witness_protocol_path.read_text())
+    witness_report=json.loads(witness_report_path.read_text())
+    if (witness_report.get('status')!='PASS' or not witness_report.get('completed')
+            or not witness_report.get('demonstration_usable') or witness_report.get('selected_raw_id')!=12250
+            or witness_report['protocol_sha256']!=sha256(witness_protocol_path)
+            or witness_report['data_sha256']!=sha256(witness_data_path)):
+        raise ValueError('Fixed playback requires the completed saved-action legal witness')
+    provenance=validate_research_initialization(source,witness_protocol['actor_provenance']['bank_sha256'])
+    if provenance!=witness_protocol['actor_provenance']:
+        raise ValueError('Dynamic baseline Actor identity differs from the legal witness source')
+    cfg=json.loads((ROOT/'configs/pace_rl.json').read_text())
+    historical_cfg=dict(provenance['historical_cfg'])
+    historical_bank=dict(sha256=historical_cfg.pop('serve_bank_sha256'),
+                         manifest=historical_cfg.pop('serve_bank_manifest'))
+    if cfg!=historical_cfg:
+        raise ValueError('Dynamic baseline changed the historical A control/observation/reward configuration')
+    data=torch.load(witness_data_path,map_location='cpu',weights_only=False)
+    mask=data['trajectory_ids']==data['raw_ids'].index(12250)
+    actions=data['actions'][mask].clone()
+    if (data['protocol_sha256']!=sha256(witness_protocol_path) or actions.shape!=(52,6)
+            or not torch.isfinite(actions).all() or not torch.equal(data['ticks'][mask],torch.arange(52))):
+        raise ValueError('Expected the complete 52-step requested-action witness')
+    for kind in ('capture','replay'):
+        selected=next(row for row in witness_report[kind]['episodes'] if row['raw_id']==12250)
+        if selected['outcome']!='legal_return':raise ValueError('Saved witness was not actually legal in both runs')
+    current=source_hashes();current.update(bc_source_hashes())
+    historical=dict(witness_protocol['source_sha256']);historical.update(witness_protocol['bc_source_sha256'])
+    # Only the bank adapter and evaluation/transfer helpers may differ. The
+    # witnessed physics, drive, event rules, observations and settings stay fixed.
+    adapter_changes={'src/airbot_tt/pace_serves.py','src/airbot_tt/pace_env.py',
+                     'scripts/train_pace.py','tests/pace_bank.py'}
+    mappings=[]
+    for name,old in historical.items():
+        now=current[name]
+        if now!=old and name not in adapter_changes:
+            raise ValueError('Dynamic baseline changed a protected witness source: '+name)
+        mappings.append(dict(path=name,historical_sha256=old,current_sha256=now,
+            reason='Dynamic bank/evaluation adapter' if now!=old else 'Unchanged witnessed source'))
+    inputs={str(path):sha256(path) for path in
+            (study_path,manifest_path,witness_protocol_path,witness_report_path,witness_data_path)}
+    inputs.update({str(ROOT/name):digest for name,digest in provenance['checked_artifact_sha256'].items()})
+    inputs.update({str(ROOT/name):digest for name,digest in bank.manifest['source']['input_sha256'].items()})
+    proof=provenance['historical_verification'];inputs[proof['path']]=proof['sha256']
+    destination.mkdir(parents=True,exist_ok=False)
+    def save(path,value):
+        temporary=path.with_suffix('.tmp')
+        temporary.write_text(json.dumps(value,indent=2,allow_nan=False)+'\n');temporary.replace(path)
+    protocol=dict(schema=study['schema'],study=study,num_envs=num_envs,cfg=cfg,
+        actor_directory=str(source),actor_provenance=provenance,
+        historical_identity_bank=historical_bank,evaluation_bank_sha256=bank.sha256,
+        evaluation_stage=bank.stage_name,source_sha256=current,historical_to_current=mappings,
+        input_sha256=inputs,policy_order=['BC_7101','BC_7102','BC_7103','fixed_script_12250'],
+        scope=study['scope'],heldout_final_test=False,episodes_per_policy=len(bank.rows),total_scored_budget=4*len(bank.rows),
+        weighting='Each declared raw ID contributes once overall; four cells also reported separately, without reweighting',
+        script_rule='Every environment uses its own policy_index; reuse the same 52 raw actions for all serves, then hold the last request')
+    save(destination/'protocol.json',protocol)
+    started=time.monotonic();runs=[]
+    torch.set_num_threads(1);ActorCritic,_=original_ppo()
+    env=PaceEnv(num_envs,device,group='A',serve_bank=bank)
+    if env.events.rules!=witness_report['capture']['event_rules']:
+        raise ValueError('Dynamic evaluation event rules differ from the legal witness')
+    by_id={row['id']:row for row in bank.rows}
+    def metrics(rows):
+        count=len(rows);outcomes=Counter(row['outcome'] for row in rows)
+        hits=sum(row['hit'] for row in rows);legal=outcomes['legal_return'];faults=outcomes['arm_fault']
+        return dict(total=count,hits=hits,legal=legal,faults=faults,outcomes=dict(outcomes),
+                    hit_rate=hits/count,legal_return_rate=legal/count,fault_rate=faults/count)
+    class FixedScript:
+        def __init__(self):
+            self.actions=actions.to(device);self.tail_steps={}
+        def act_inference(self,obs):
+            indices=env.policy_index
+            for index in (indices>=len(self.actions)).nonzero().flatten().cpu().tolist():
+                key=(index,int(env.serve_id[index]))
+                self.tail_steps[key]=self.tail_steps.get(key,0)+1
+            return self.actions[indices.clamp_max(len(self.actions)-1)]
+    for name in protocol['policy_order']:
+        if time.monotonic()-started>=study['maximum_seconds']:
+            save(destination/'results.json',dict(status='FAIL',evaluation_complete=False,
+                stop_reason='time_budget_before_next_policy',unrun_policies=protocol['policy_order'][len(runs):],
+                total_scored_episodes=sum(row['metrics']['total'] for row in runs),runs=runs,
+                seconds=time.monotonic()-started,ppo_updates=0,bc_updates=0,optimizer_constructed=False))
+            raise RuntimeError('Dynamic evaluation time budget exhausted; completed policy results retained')
+        seed=None;transfer=None;weights=None
+        if name.startswith('BC_'):
+            seed=int(name.removeprefix('BC_'));torch.manual_seed(seed)
+            p=cfg['ppo']
+            policy=ActorCritic(115,200,6,actor_hidden_dims=p['hidden'],critic_hidden_dims=p['hidden'],
+                               activation='elu',init_noise_std=p['init_std']).to(device)
+            transfer=load_research_actor(policy,source,seed,provenance)
+            policy.eval();policy.requires_grad_(False)
+            weights={key:value.detach().clone() for key,value in policy.state_dict().items()}
+        else:policy=FixedScript()
+        evaluation_started=time.monotonic()
+        evaluation=evaluate_bank(env,policy,capture=False)
+        rows=evaluation['episodes']
+        if len(rows)!=len(bank.rows) or [row['raw_id'] for row in rows]!=[row['id'] for row in bank.rows]:
+            raise RuntimeError('Dynamic evaluation did not complete every declared serve exactly once')
+        for row in rows:
+            expected=by_id[row['raw_id']]
+            if row['initial_state']!=expected['state']:raise RuntimeError('Dynamic initial state changed')
+            row.update(cell=expected['cell'],legal=row['outcome']=='legal_return',fault=row['outcome']=='arm_fault')
+            if seed is None:row['script_tail_hold_steps']=policy.tail_steps.get((row['env'],row['serve']),0)
+        if weights is not None and any(not torch.equal(value,weights[key]) for key,value in policy.state_dict().items()):
+            raise RuntimeError('Read-only dynamic evaluation changed policy parameters')
+        evaluation['scope']='Complete declared dynamic training cohort, unweighted per raw ID; not final-test performance'
+        result=dict(policy=name,training_seed=seed,actor_transfer=transfer,
+            metrics=metrics(rows),cells={cell:metrics([r for r in rows if r['cell']==cell]) for cell in bank.cell_names},
+            evaluation=evaluation,seconds=time.monotonic()-evaluation_started,policy_unchanged=True)
+        if seed is None:
+            result.update(script_data_sha256=sha256(witness_data_path),script_samples=len(actions),
+                script_tail_hold_steps_scored=sum(row['script_tail_hold_steps'] for row in rows),
+                script_tail_hold_steps_including_padding_and_replacements=sum(policy.tail_steps.values()))
+        runs.append(result);save(destination/f'{name}.json',result)
+        print('REEVALUATE_DYNAMIC',name,json.dumps(result['metrics']),flush=True)
+    after=source_hashes();after.update(bc_source_hashes())
+    if after!=current or any(sha256(Path(name))!=digest for name,digest in inputs.items()):
+        raise RuntimeError('Dynamic evaluation source or inputs changed during execution')
+    report=dict(status='PASS',evaluation_complete=True,event_rules=env.events.rules,scope=protocol['scope'],
+        study=study,source_sha256=current,historical_to_current=mappings,input_sha256=inputs,
+        protocol_sha256=sha256(destination/'protocol.json'),runs=runs,seconds=time.monotonic()-started,
+        total_scored_episodes=sum(row['metrics']['total'] for row in runs),heldout_final_test=False,
+        ppo_updates=0,bc_updates=0,predictor_updates=0,optimizer_constructed=False)
+    save(destination/'results.json',report)
+    return report
+
+
+def reevaluate(device,num_envs,source,destination,serve_bank=None,frozen_predictor=None,mean_predictor=None,study_path=None):
     """Re-score frozen policies under current event rules; never construct PPO."""
     from airbot_tt.pace_env import PaceEnv
     from pace_m7 import source_hashes
+    if study_path is not None and json.loads(Path(study_path).read_text()).get('schema')=='airbot-dynamic-evaluation-v1':
+        if any(value is not None for value in (serve_bank,frozen_predictor,mean_predictor)):
+            raise ValueError('Dynamic evaluation takes its bank and fixed-action witness from the explicit study')
+        return reevaluate_dynamic(device,num_envs,source,destination,study_path)
     source=Path(source);destination=Path(destination)
     protocol=json.loads((source/'protocol.json').read_text())
+    if protocol.get('schema')=='airbot-return-study-v1':
+        if any(value is not None for value in (serve_bank,frozen_predictor,mean_predictor)):
+            raise ValueError('R evaluation reads bank/predictor settings from its parent protocol')
+        return reevaluate_return(device,num_envs,source,destination,study_path)
+    if study_path is not None:
+        raise ValueError('An evaluation study is supported only for R checkpoints')
     cfg=protocol['cfg']
     modes=[predictor_mode(group) for group in protocol['groups']]
     if any(mode!='none' for mode in modes) and len(modes)!=1:

@@ -1,0 +1,86 @@
+{
+  "schema": "airbot-return-study-v1",
+  "variant": "half-table-return-lower-noise-v1",
+  "scope": "Continue every final synthetic_01 policy with smaller exploration, equivalent raw-action anchor, critic recalibration and fresh PPO optimizer. This is a development repair, not isolated causal attribution or final M8 evaluation.",
+  "serve_bank": null,
+  "synthetic_serve": {
+    "z_m": 2.3,
+    "y_half_range_m": 0.015
+  },
+  "actor_initialization": {
+    "schema": "airbot-m74-a-actor-transfer-v1",
+    "directory": ".agents/runs/foundation/m7/m74/ab",
+    "protocol": {
+      "path": ".agents/runs/foundation/m7/m74/ab/protocol.json",
+      "sha256": "f753a1ba6f04fc3aa9201f41c2fa111cf1c1666e5837763face6bfbfcceb5b6d"
+    },
+    "integration_verification": {
+      "path": ".agents/runs/foundation/m7/e_integration/verification.json",
+      "sha256": "e089164f940eee8b2156bc4a661d91983c06abb0ac75b45e950614d0b1162469"
+    },
+    "combined": {
+      "path": ".agents/runs/foundation/m7/e_integration/gates/combined.json",
+      "sha256": "7e649dc55f9665b9a3a1fa0422d56458f9678f7578717b3e13fcc242113a68fb"
+    },
+    "policy_sha256": {
+      "7101": "058e3a748ed5683be511a869f4337d33323ec967e210f0829fd9ec30fdd8ec6d",
+      "7102": "05db2c8d6f9b567d3bc509c29125ae33349ec2e6cedb993cf5b3893b20c8e224",
+      "7103": "5d8546e731b2d30438cf0447b119c078723e9a68e21950bf1a50255055e7421e"
+    }
+  },
+  "seeds": [
+    7103,
+    7101,
+    7102
+  ],
+  "num_envs": 16,
+  "iterations": 32,
+  "evaluation_interval": 8,
+  "evaluation": {
+    "seed": 7511,
+    "episodes": 32
+  },
+  "maximum_seconds_per_seed": 1800,
+  "checkpoint_selection": "last",
+  "resume_directory": null,
+  "return_quality": {
+    "schema": "half-table-return-v1",
+    "table_scale_m": 0.3,
+    "net_scale_m": 0.1,
+    "horizon_s": 2.0,
+    "weight": 1.0,
+    "legal_return": 5.0,
+    "unsafe": -2.0
+  },
+  "ppo": {
+    "steps": 96,
+    "epochs": 2,
+    "minibatches": 4,
+    "learning_rate": 1e-05,
+    "gamma": 0.998,
+    "lambda": 0.98,
+    "entropy": 0.0,
+    "clip": 0.2,
+    "init_std": 0.03,
+    "anchor_coef": 0.0018,
+    "kl_stop": 0.01,
+    "kl_abort": 0.02
+  },
+  "critic_warmup": {
+    "steps": 96,
+    "epochs": 10,
+    "minibatches": 4,
+    "learning_rate": 0.0001
+  },
+  "continuation": {
+    "schema": "airbot-return-lower-noise-v1",
+    "directory": ".agents/runs/foundation/m7/return_study/synthetic_01",
+    "protocol_sha256": "6e1120c0030421e4b0930262eeb1eb557ced59a5128a872a5d9bb25bbbf22bdd",
+    "results_sha256": "a5a4a317ef5fcda7e0140104f599fa9ebb623e72db3d07fde0e92c05515ef7b8",
+    "policy_sha256": {
+      "7101": "be1be3b86b1efaefedfb4b1d77e44be74224bcd9d67a5d4a1ed483501d4034d0",
+      "7102": "7b0a89e27a0c5c9f31e4f03e3de93c659bbadbaf6a6d62995439450978116de1",
+      "7103": "a4802cb20cf1e7988c98d72875ea3a494c0395ae99af993cb67896ff08895383"
+    }
+  }
+}

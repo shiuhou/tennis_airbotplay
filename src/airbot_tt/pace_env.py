@@ -18,13 +18,16 @@ from .runtime import _articulation_config, configure_racket_colliders
 from .tool import racket_model
 from .ball_scene import BallTestbed
 from .pace_control import PositionCommand, TensorShotEvents, TensorReleaseLatch
-from .pace_guidance import apex_teacher, return_teacher, guidance_rewards
+from .pace_guidance import (apex_teacher, return_teacher, guidance_rewards,
+                            half_table_quality, validate_return_quality_config)
 
 
 class PaceEnv:
-    def __init__(self,num_envs=1,device='cuda:0',seed=7101,group='A',decimation=None,serve_y_half_range_m=None,serve_z_m=None,serve_bank=None,frozen_predictor=None,mean_predictor=None):
-        if group not in ('A','B','C','D','E','E-online','E-frozen','E-mean'):
-            raise ValueError('Implemented groups: A, B, C, D, E (online), E-online, E-frozen, E-mean')
+    def __init__(self,num_envs=1,device='cuda:0',seed=7101,group='A',decimation=None,serve_y_half_range_m=None,serve_z_m=None,serve_bank=None,frozen_predictor=None,mean_predictor=None,return_quality=None):
+        if group not in ('A','B','C','D','E','E-online','E-frozen','E-mean','R'):
+            raise ValueError('Implemented groups: A, B, C, D, E (online), E-online, E-frozen, E-mean, R')
+        if (group=='R') != (return_quality is not None):
+            raise ValueError('R requires explicit return_quality; other groups reject it')
         if (group=='E-frozen') != (frozen_predictor is not None):
             raise ValueError('E-frozen requires an explicit frozen predictor artifact; other groups reject it')
         if (group=='E-mean') != (mean_predictor is not None):
@@ -33,11 +36,13 @@ class PaceEnv:
         self.online=None;self.frozen=None
         self.serve_bank=None
         if serve_bank is not None:
-            if group!='A' or serve_y_half_range_m is not None or serve_z_m is not None:
-                raise ValueError('Fixed serve-bank diagnostic requires A without synthetic serve overrides')
-            from .pace_serves import FixedServeBank
-            self.serve_bank=FixedServeBank(serve_bank)
+            if group not in ('A','R') or serve_y_half_range_m is not None or serve_z_m is not None:
+                raise ValueError('Fixed serve-bank diagnostic requires A/R without synthetic serve overrides')
+            from .pace_serves import FixedServeBank, DynamicServeBank
+            self.serve_bank=(serve_bank if isinstance(serve_bank,DynamicServeBank)
+                             else FixedServeBank(serve_bank))
         self.cfg=json.loads((ROOT/'configs/pace_rl.json').read_text())
+        if group=='R':self.cfg['return_quality']=validate_return_quality_config(return_quality)
         self.strike=json.loads((ROOT/'configs/strike.json').read_text())
         if serve_y_half_range_m is not None:
             if not np.isfinite(serve_y_half_range_m) or serve_y_half_range_m<0:
@@ -162,7 +167,9 @@ class PaceEnv:
         """Restart bank schedules/logs; caller must next reset all environments."""
         if self.serve_bank is None:raise ValueError('No fixed serve bank is configured')
         from .pace_serves import ShuffledServeCycles
-        self.bank_cycle=ShuffledServeCycles(len(self.serve_bank.rows),self.n,seed)
+        self.bank_cycle=(self.serve_bank.make_cycles(self.n,seed)
+                         if hasattr(self.serve_bank,'make_cycles') else
+                         ShuffledServeCycles(len(self.serve_bank.rows),self.n,seed))
         self.bank_index.fill(-1)
         self.bank_initial_states.fill(0)
         self.bank_draws=[]
@@ -295,20 +302,27 @@ class PaceEnv:
         self.valid_seconds+=valid*self.dt;self.plateau_seconds+=(valid & (distance<=.15))*self.dt
         g=self.guidance
         self.episode_guidance+=torch.exp(-distance.clamp_min(g['hit_floor_m'])/g['hit_std_m']**2)*valid*g['hit_weight']*self.dt
-        if self.group in ('C','D','E','E-online','E-frozen','E-mean'):
+        if self.group in ('C','D','E','E-online','E-frozen','E-mean','R'):
             tcp,quat,tcp_velocity=self.tcp()
             axis=torch.zeros_like(tcp);axis[:,2]=1
             normal=quat_rotate(quat,axis)
             legal=self.events.hit & (self.events.outcome==0) & ~contacts[:,3] & ~contacts[:,0] & ~contacts[:,1]
             released=self.release.update(self.elapsed,state,contacts[:,2],legal,tcp,normal,tcp_velocity)
             for i in released.nonzero().flatten().cpu().tolist():
-                measured=state[i].cpu().numpy();prediction=return_teacher(measured,config=self.bc)
+                measured=state[i].cpu().numpy()
+                if self.group=='R':
+                    prediction=half_table_quality(measured,cfg=self.cfg['return_quality'],config=self.bc)
+                    value=prediction['quality']*self.cfg['return_quality']['weight']
+                    components=dict(quality=value)
+                else:
+                    prediction=return_teacher(measured,config=self.bc)
+                    parts=guidance_rewards(tcp[i].cpu().numpy(),{'valid':False},prediction,cfg=self.guidance)
+                    value=parts['weighted']['landing']+parts['weighted']['net']
+                    components=parts['weighted']
                 self.return_prediction_valid[i]=prediction['valid']
-                parts=guidance_rewards(tcp[i].cpu().numpy(),{'valid':False},prediction,cfg=self.guidance)
-                value=parts['weighted']['landing']+parts['weighted']['net']
                 self.episode_return[i]+=value
                 self.return_records[i]=dict(time_s=float(self.elapsed[i]),state=measured.tolist(),
-                    prediction=prediction,reward=value,components=parts['weighted'])
+                    prediction=prediction,reward=value,components=components)
         return first_hit
 
     def step(self,action,*,auto_reset=True):
@@ -339,10 +353,16 @@ class PaceEnv:
         p,_,_=self.tcp();state=self.state()
         distance=torch.linalg.vector_norm(p-self.teacher_point,dim=1)
         r=self.cfg['reward'];dense=self.episode_guidance-previous_guidance
-        reward=hit*r['contact']+(self.events.outcome==6)*r['legal_return']+r['action_rate']*((action-old)**2).sum(1)*self.policy_dt
-        reward+=(self.events.outcome==2)*r['fault']
+        if self.group=='R':
+            q=self.cfg['return_quality']
+            unsafe=(self.events.outcome==1)|(self.events.outcome==2)|(self.events.outcome==4)
+            reward=(self.events.outcome==6)*q['legal_return']+unsafe*q['unsafe']
+            reward+=r['action_rate']*((action-old)**2).sum(1)*self.policy_dt
+        else:
+            reward=hit*r['contact']+(self.events.outcome==6)*r['legal_return']+r['action_rate']*((action-old)**2).sum(1)*self.policy_dt
+            reward+=(self.events.outcome==2)*r['fault']
         if self.group in ('B','D','E','E-online','E-frozen','E-mean'):reward+=dense
-        if self.group in ('C','D','E','E-online','E-frozen','E-mean'):reward+=self.episode_return-previous_return
+        if self.group in ('C','D','E','E-online','E-frozen','E-mean','R'):reward+=self.episode_return-previous_return
         self.episode_reward+=reward
         self.hit_reward_steps+=(dense>0).long()
         self.policy_index+=1
@@ -379,7 +399,7 @@ class PaceEnv:
                            predictor_mode=self.predictor_mode,hint_reference_steps=int(self.hint_reference_steps[i]),
                            hint_error_sq_sum_m2=float(self.hint_error_sq_sum[i]),
                            hint_teacher_rmse_m=float(torch.sqrt(self.hint_error_sq_sum[i]/self.hint_reference_steps[i])) if self.hint_reference_steps[i]>0 else None)
-            if self.group in ('C','D','E','E-online','E-frozen','E-mean'):
+            if self.group in ('C','D','E','E-online','E-frozen','E-mean','R'):
                 row.update(return_guidance=float(self.episode_return[i]),release_reason=self.release.reasons[int(self.release.reason[i])],return_record=self.return_records[i])
             info['episodes'].append(row)
         if auto_reset and ids.numel():self.reset(ids)

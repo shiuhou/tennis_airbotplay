@@ -267,4 +267,87 @@ class FrozenObservationTests(unittest.TestCase):
         self.assertIsNone(mean.frozen.predictor.optimizer)
 
 
+class ReturnRewardTests(unittest.TestCase):
+    """Exercise actual step reward aggregation; physics/latch have separate tests."""
+
+    @staticmethod
+    def env():
+        from airbot_tt.pace_control import TensorReleaseLatch
+        env=FrozenObservationTests.tensor_env('R')
+        env.cfg['return_quality']=dict(legal_return=5.,unsafe=-2.)
+        env.release=TensorReleaseLatch(2,'cpu')
+        env.distance_min=torch.ones(2);env.valid_seconds=torch.zeros(2);env.plateau_seconds=torch.zeros(2)
+        env.serve_bank=None;env.return_records=[None,None];env.strike=dict(goal_half_width_m=.2)
+        return env
+
+    def test_no_contact_or_apex_reward_and_quality_paid_once_without_dt(self):
+        env=self.env();ticks=0
+        def physics():
+            nonlocal ticks
+            ticks+=1;env.episode_guidance+=10.;env.events.hit[:]=True
+            if ticks==2:
+                env.release.reason[:]=2;env.return_prediction_valid[:]=True
+                env.episode_return+=.2
+            return torch.ones(2,dtype=torch.bool)
+        env.physics_step=physics
+        for expected,event in [(0.,False),(.2,True),(0.,False)]:
+            actor,critic,reward,done,info=env.step(torch.zeros(2,6),auto_reset=False)
+            torch.testing.assert_close(reward,torch.full((2,),expected))
+            self.assertEqual(actor.shape,(2,115));self.assertEqual(critic.shape,(2,200))
+            self.assertFalse(done.any());self.assertEqual(info['return_events'].tolist(),[event,event])
+            self.assertEqual(info['return_valid_events'].tolist(),[event,event])
+
+    def test_actual_outcome_rewards_and_raw_action_rate_cost(self):
+        for outcome,amount in [(6,5.),(1,-2.),(2,-2.),(4,-2.),(5,0.),(7,0.),(8,0.)]:
+            with self.subTest(outcome=outcome):
+                env=self.env()
+                def physics():
+                    env.events.outcome[:]=outcome
+                    return torch.zeros(2,dtype=torch.bool)
+                env.physics_step=physics
+                # Raw action=2 is deliberately outside controller clipping.
+                _,_,reward,done,info=env.step(torch.full((2,6),2.),auto_reset=False)
+                expected=amount-.001*(6*4)/48
+                torch.testing.assert_close(reward,torch.full((2,),expected))
+                self.assertTrue(done.all());self.assertEqual(len(info['episodes']),2)
+                self.assertEqual(info['episodes'][0]['return_guidance'],0.)
+                self.assertIsNone(info['episodes'][0]['return_record'])
+                with self.assertRaisesRegex(RuntimeError,'Reset finished'):
+                    env.step(torch.zeros(2,6),auto_reset=False)
+
+
+class BankEvaluationTests(unittest.TestCase):
+    def test_multiple_batches_keep_slow_first_episodes_and_exclude_padding(self):
+        from types import SimpleNamespace
+        from pace_bank import evaluate_bank
+        states=np.arange(30,dtype=float).reshape(5,6)
+        bank=SimpleNamespace(rows=[dict(id=100+i,state=row.tolist()) for i,row in enumerate(states)],
+                             states=states,sha256='test-data')
+        class Env:
+            n=2;ids=torch.arange(2);prediction_collect=True
+            serve_bank=bank;events=SimpleNamespace(rules='rally_net_contact_v2')
+            shot={'timeout_s':1.};policy_dt=.1
+            ball=SimpleNamespace(data=SimpleNamespace(root_ang_vel_w=torch.zeros(2,3)))
+            def reset(self,ids,bank_indices):self.indices=bank_indices;self.tick=0
+            def state(self):return torch.tensor(states[self.indices])
+            def observations(self):return torch.zeros(2,115),None
+            def physics_step(self):pass
+            def step(self,action):
+                self.tick+=1;rows=[]
+                for i in range(2):
+                    if i==1 and self.tick!=3:continue
+                    index=int(self.indices[i])
+                    rows.append(dict(env=i,raw_id=100+index if self.tick==1 or i==1 else -1,
+                        initial_state=states[index].tolist(),hit=i==1,
+                        outcome='legal_return' if i==1 else 'miss',target_success=False))
+                return torch.zeros(2,115),None,None,None,{'episodes':rows}
+        env=Env();policy=SimpleNamespace(act_inference=lambda obs:torch.zeros(2,6))
+        result=evaluate_bank(env,policy)
+        self.assertEqual([r['raw_id'] for r in result['episodes']],[100,101,102,103,104])
+        self.assertEqual(result['total'],5)
+        self.assertEqual(result['outcomes'],{'miss':3,'legal_return':2})
+        self.assertEqual(result['padded_environments_excluded'],1)
+        self.assertTrue(env.prediction_collect)
+
+
 if __name__=='__main__': unittest.main()

@@ -87,12 +87,15 @@ def interactive(control, app):
 
 
 def dispatch(args, app):
+    if args.mode == "pace-return":
+        from train_pace import train_return
+        return train_return(args.device, args.pace_study_config, args.pace_output)
     if args.mode == "pace-bc":
         from contact_bc import run
         return run(args.device,args.pace_envs,args.pace_output,args.pace_serve_bank,args.pace_checkpoints,args.pace_gate_dir)
     if args.mode == "pace-eval":
         from train_pace import reevaluate
-        return reevaluate(args.device, args.pace_envs, args.pace_checkpoints, args.pace_output, args.pace_serve_bank, args.pace_frozen_predictor, args.pace_mean_predictor)
+        return reevaluate(args.device, args.pace_envs, args.pace_checkpoints, args.pace_output, args.pace_serve_bank, args.pace_frozen_predictor, args.pace_mean_predictor, study_path=args.pace_study_config)
     if args.mode in ('pace-smoke', 'pace-ab'):
         from train_pace import run
         return run(args.device, args.pace_envs, 'smoke' if args.mode=='pace-smoke' else 'ab', args.pace_output, args.pace_learning_rate, args.pace_serve_y_half_range, args.pace_groups, args.pace_serve_z, args.pace_serve_bank, args.pace_gate_dir, args.pace_actor_init, args.pace_frozen_predictor, args.pace_mean_predictor)
@@ -216,9 +219,10 @@ def dispatch(args, app):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("--mode", choices=["verify", "contact", "demo", "state", "interactive", "ball", "shot", "prediction", "strike", "impact", "return", "return-demo", "pace-data", "pace-check", "pace-smoke", "pace-ab", "pace-eval", "pace-bc"], default="interactive")
+    parser.add_argument("--mode", choices=["verify", "contact", "demo", "state", "interactive", "ball", "shot", "prediction", "strike", "impact", "return", "return-demo", "pace-data", "pace-check", "pace-smoke", "pace-ab", "pace-eval", "pace-bc", "pace-return"], default="interactive")
     parser.add_argument("--report")
     parser.add_argument("--pace-output", default=".agents/runs/foundation/m7/smoke")
+    parser.add_argument("--pace-study-config", type=Path, help="Explicit return-study training budget or R evaluation specification")
     parser.add_argument("--pace-checkpoints", help="Existing run directory for frozen re-evaluation or the original five-serve BC baseline")
     parser.add_argument("--pace-envs", type=int, default=2)
     parser.add_argument("--pace-serve-bank", type=Path, help="Validated fixed five-serve manifest; A diagnostic only")
@@ -298,6 +302,12 @@ def main():
     if args.pace_gate_dir is not None and args.mode not in ("pace-smoke","pace-ab","pace-bc"):
         parser.error("Gate directory requires PPO or BC mode")
     args.enable_cameras = args.enable_cameras or args.mode in ("demo", "return-demo")
+    if args.mode == "pace-return" and args.pace_study_config is None:
+        parser.error("pace-return requires --pace-study-config")
+    if args.pace_study_config is not None and args.mode not in ("pace-return", "pace-eval"):
+        parser.error("--pace-study-config is only valid for pace-return or R pace-eval")
+    if args.mode == "pace-return" and (args.tool_config or args.obstacles):
+        parser.error("pace-return supplies its validated fixed tool and scene")
     if args.mode in ("verify", "contact") and args.obstacles:
         parser.error("Acceptance modes supply their own test obstacles.")
     if args.contact_body and (args.mode != "contact" or not args.tool_config):

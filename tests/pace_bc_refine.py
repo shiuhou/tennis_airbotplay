@@ -1,6 +1,7 @@
 """Bounded corrective BC candidates and the original paired noise diagnostic.
 
-Use --launch for the pinned host Docker launcher; fit/noise run inside Isaac.
+Use --launch for the pinned host Docker launcher. The explicit legal-fit stage
+continues each contact Actor on one verified legal trajectory plus retained data.
 """
 import argparse
 import hashlib
@@ -46,8 +47,8 @@ def launch():
     argv=[a for a in sys.argv[1:] if a!='--launch']
     stage=argv[argv.index('--stage')+1]
     output=Path(argv[argv.index('--output')+1]).resolve()
-    report=output/('results.json' if stage=='fit' else 'noise.json')
-    if report.exists() or (stage=='fit' and output.exists()):
+    report=output/('noise.json' if stage=='noise' else 'results.json')
+    if report.exists() or (stage!='noise' and output.exists()):
         raise ValueError('Completed or partial study exists; preserve it and inspect before resuming')
     output.parent.mkdir(parents=True,exist_ok=True)
     cache=Path(os.environ.get('XDG_CACHE_HOME',str(Path.home()/'.cache')))/'airbot-isaac'
@@ -81,7 +82,7 @@ if __name__=='__main__' and '--launch' in sys.argv:
 if __name__=='__main__':
     from isaaclab.app import AppLauncher
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--stage',choices=['fit','noise'],required=True)
+    parser.add_argument('--stage',choices=['fit','noise','legal-fit'],required=True)
     parser.add_argument('--candidate',type=int,choices=[1,2,3],default=1)
     parser.add_argument('--output',type=Path,required=True)
     AppLauncher.add_app_launcher_args(parser)
@@ -212,11 +213,12 @@ def new_policy(seed,cfg,device,baseline):
     return policy
 
 
-def fit_scheduled_actor(policy,observations,actions,weights):
+def fit_scheduled_actor(policy,observations,actions,weights,*,settings=None):
     """Same weighted Adam fit, with official PyTorch cosine decay only."""
-    cfg=recipe();before={k:v.detach().clone() for k,v in policy.state_dict().items()}
+    cfg=recipe() if settings is None else settings
+    before={k:v.detach().clone() for k,v in policy.state_dict().items()}
     optimizer=torch.optim.Adam(policy.actor.parameters(),lr=cfg['learning_rate'])
-    scheduler=torch.optim.lr_scheduler.CosineAnnealingLR(optimizer,T_max=cfg['updates'],eta_min=1e-5)
+    scheduler=torch.optim.lr_scheduler.CosineAnnealingLR(optimizer,T_max=cfg['updates'],eta_min=cfg.get('eta_min',1e-5))
     started=time.monotonic();history=[]
     for step in range(1,cfg['updates']+1):
         optimizer.zero_grad(set_to_none=True)
@@ -308,6 +310,139 @@ def fit_candidate(output,candidate,device):
     return result
 
 
+def legal_training_data():
+    """Replace only raw12250 labels; keep the other four balls bit-for-bit."""
+    from airbot_tt.pace_bc import validate_research_initialization
+    from pace_m7 import source_hashes
+    parent=BASE/'refinement/candidate_2'
+    witness=ROOT/'.agents/runs/foundation/m7/return_study/legal_witness_capture'
+    transfer=validate_research_initialization(parent,digest(BASE/'manifest.json'))
+    evidence=read(witness/'noise_witness.json');protocol=read(witness/'noise_witness_protocol.json')
+    data_path=witness/'noise_witness.pt'
+    if (evidence['status']!='PASS' or not evidence['completed'] or not evidence['demonstration_usable']
+            or evidence['witness_status']!='PASS' or evidence['replay_status']!='PASS'
+            or evidence['selected_raw_id']!=12250 or not evidence['policy_unchanged']
+            or evidence['replay_action_exhausted_raw_ids']
+            or evidence['protocol_sha256']!=digest(witness/'noise_witness_protocol.json')
+            or evidence['data_sha256']!=digest(data_path)
+            or digest(data_path)!='233bc95b4d27f85a1180845b21853e080ab970b43ef78b047123711e968477e8'
+            or protocol['schema']!='airbot-bc-noise-witness-v1'
+            or protocol['source_sha256']!=source_hashes() or protocol['bc_source_sha256']!=bc_source_hashes()
+            or protocol['script_sha256']!=digest(ROOT/'tests/pace_bc_rollout.py')):
+        raise ValueError('Legal fitting requires the verified, current-source, complete witness')
+    for kind in ('capture','replay'):
+        rows=evidence[kind]['episodes']
+        if ([r['raw_id'] for r in rows]!=list(FIVE_SERVE_IDS)
+                or rows[list(FIVE_SERVE_IDS).index(12250)]['outcome']!='legal_return'):
+            raise ValueError('The witness must really return raw12250 legally in capture and playback')
+    original=torch.load(parent/'dataset.pt',map_location='cpu',weights_only=True)
+    legal=torch.load(data_path,map_location='cpu',weights_only=True)
+    if (legal['schema']!=protocol['schema'] or legal['protocol_sha256']!=evidence['protocol_sha256']
+            or legal['raw_ids']!=list(FIVE_SERVE_IDS)):
+        raise ValueError('Witness observations/actions are not bound to the verified report')
+    mask=legal['trajectory_ids']==legal['raw_ids'].index(12250)
+    count=int(mask.sum())
+    if (count!=52 or evidence['samples_by_id']['12250']!=count
+            or not torch.equal(legal['ticks'][mask],torch.arange(count))):
+        raise ValueError('Expected the complete 52-step legal episode, with no filtering')
+    chunks={key:[] for key in ('observations','actions','weights')};meta=[];offset=removed=0
+    for row in original['trajectories']:
+        stop=offset+row['samples']
+        if row['raw_id']==12250:
+            removed+=row['samples']
+        else:
+            for key in chunks:chunks[key].append(original[key][offset:stop])
+            meta.append(dict(row))
+        offset=stop
+    if offset!=792 or removed!=109 or len(meta)!=19:
+        raise ValueError('The frozen contact dataset composition changed')
+    for key in ('observations','actions'):chunks[key].append(legal[key][mask])
+    chunks['weights'].append(torch.full((count,),.2/count,dtype=original['weights'].dtype))
+    meta.append(dict(raw_id=12250,source='legal_witness',switch_tick=0,first_tick=0,last_tick=count-1,
+        samples=count,weight=.2,row_weight=.2/count,identity='legal-witness:'+evidence['data_sha256']+':12250'))
+    dataset={key:torch.cat(values) for key,values in chunks.items()};dataset['trajectories']=meta
+    if (dataset['observations'].shape!=(735,115) or dataset['actions'].shape!=(735,6)
+            or not all(torch.isfinite(dataset[key]).all() for key in chunks)
+            or dataset['actions'].abs().max()>1+1e-7
+            or abs(float(dataset['weights'].sum())-1)>1e-6):
+        raise ValueError('Invalid legal/contact mixture')
+    inputs={str((ROOT/name).resolve()):sha for name,sha in transfer['checked_artifact_sha256'].items()}
+    for path in (data_path,witness/'noise_witness.json',witness/'noise_witness_protocol.json',
+                 ROOT/'tests/pace_bc_rollout.py',Path(transfer['historical_verification']['path'])):
+        inputs[str(path.resolve())]=digest(path)
+    return dataset,transfer,inputs
+
+
+def fit_legal(output,device):
+    """One bounded three-seed legal-demonstration candidate, without automatic PPO."""
+    from airbot_tt.pace_bc import load_research_actor
+    from airbot_tt.pace_env import PaceEnv
+    from pace_bank import evaluate_bank
+    from pace_m7 import source_hashes
+    from train_pace import validate_return_replay
+    output=Path(output);started=time.monotonic()
+    dataset,transfer,inputs=legal_training_data()
+    parent=BASE/'refinement/candidate_2';old=read(parent/'results.json')
+    cfg=read(ROOT/'configs/pace_rl.json')
+    cfg.update(serve_bank_sha256=digest(BASE/'manifest.json'),serve_bank_manifest=read(BASE/'manifest.json'))
+    if cfg!=transfer['historical_cfg']:
+        raise ValueError('Legal BC retains the complete historical A environment configuration')
+    settings=dict(learning_rate=1e-4,eta_min=1e-5,updates=500,log_interval=100,maximum_fit_seconds=300)
+    protocol=dict(schema='airbot-legal-bc-v1',cfg=cfg,seeds=[7101,7102,7103],num_envs=16,
+        fit=settings,optimizer='Fresh Adam over Actor only',scheduler='CosineAnnealingLR',checkpoint_selection='last',
+        actor_transfer=transfer,source_sha256=source_hashes(),bc_source_sha256=bc_source_hashes(),
+        study_source_sha256={'tests/pace_bc_refine.py':digest(__file__)},input_sha256=inputs,
+        retained_samples=683,removed_contact_samples=109,legal_samples=52,total_samples=735,
+        weighting='Other four balls retain exact source observations/actions/weights; raw12250 full legal episode has mass .2',
+        acceptance='Each previously hit raw_id must still hit, and raw12250 must be legal; no requirement to retain historical misses as skills',
+        scope='One known five-ball development candidate; not generalization, reactive-skill proof or final M7/M8 acceptance',
+        ppo_updates=0,automatic_noise_or_ppo=False)
+    output.mkdir(parents=True,exist_ok=False)
+    torch.save(dataset,output/'dataset.pt');protocol['dataset_sha256']=digest(output/'dataset.pt')
+    save(output/'protocol.json',protocol);protocol_sha=digest(output/'protocol.json')
+    torch.set_num_threads(1)
+    env=PaceEnv(16,device,group='A',serve_bank=BASE/'manifest.json')
+    obs,actions,weights=(dataset[key].to(device) for key in ('observations','actions','weights'))
+    baseline=Path(read(parent/'protocol.json')['baseline_directory']);runs=[]
+    for seed in protocol['seeds']:
+        policy=new_policy(seed,cfg,device,baseline)
+        initialization=load_research_actor(policy,parent,seed,transfer)
+        fitting=fit_scheduled_actor(policy,obs,actions,weights,settings=settings)
+        artifact=output/f'actor_{seed}.pt'
+        torch.save(dict(seed=seed,actor={k:v.detach().cpu().clone() for k,v in policy.actor.state_dict().items()},
+            protocol_sha256=protocol_sha,actor_initialization=initialization,fitting=fitting),artifact)
+        evaluation=evaluate_bank(env,policy,capture=True)
+        restored=new_policy(seed,cfg,device,baseline)
+        restored.actor.load_state_dict(torch.load(artifact,map_location='cpu',weights_only=True)['actor'])
+        with torch.no_grad():
+            if not torch.equal(policy.act_inference(obs),restored.act_inference(obs)):
+                raise RuntimeError('Reload changed Actor predictions on the fixed training inputs')
+        replay=evaluate_bank(env,restored,capture=True)
+        reload_proof=validate_return_replay(replay,evaluation)
+        previous=next(row for row in old['runs'] if row['seed']==seed)['evaluation']['episodes']
+        hits={row['raw_id'] for row in evaluation['episodes'] if row['hit']}
+        protected=[row['raw_id'] for row in previous if row['hit']]
+        lost=[raw_id for raw_id in protected if raw_id not in hits]
+        legal=next(row for row in evaluation['episodes'] if row['raw_id']==12250)['outcome']=='legal_return'
+        run=dict(seed=seed,actor_sha256=digest(artifact),actor_initialization=initialization,fitting=fitting,
+            evaluation=evaluation,replay_evaluation=replay,reload_verification=reload_proof,
+            protected_contact_raw_ids=protected,lost_contact_raw_ids=lost,contacts=len(hits),
+            raw12250_legal=legal,capability_status='PASS' if legal and not lost else 'FAIL')
+        runs.append(run);save(output/f'bc_{seed}.json',run)
+        print('LEGAL_BC',seed,'contacts',len(hits),'lost',lost,'raw12250_legal',legal,flush=True)
+    if (any(digest(path)!=sha for path,sha in inputs.items())
+            or protocol['source_sha256']!=source_hashes() or protocol['bc_source_sha256']!=bc_source_hashes()
+            or protocol['study_source_sha256']['tests/pace_bc_refine.py']!=digest(__file__)):
+        raise RuntimeError('Legal BC inputs or sources changed during execution')
+    result=dict(status='PASS',schema=protocol['schema'],runs=runs,
+        capability_status='PASS' if all(row['capability_status']=='PASS' for row in runs) else 'FAIL',
+        scored_episodes=15,reload_episodes=15,bc_updates=sum(row['fitting']['optimizer_steps'] for row in runs),
+        ppo_transitions=0,noise_status='NOT_RUN',automatic_noise_or_ppo=False,
+        protocol_sha256=protocol_sha,seconds=time.monotonic()-started)
+    save(output/'results.json',result)
+    return result
+
+
 def noise(directory,device):
     from airbot_tt.pace_env import PaceEnv
     from airbot_tt.pace_bc import validate_initialization,load_actor_initialization
@@ -336,7 +471,8 @@ def noise(directory,device):
 if __name__=='__main__':
     code=0
     try:
-        result=fit_candidate(args.output,args.candidate,args.device) if args.stage=='fit' else noise(args.output,args.device)
+        result=(fit_candidate(args.output,args.candidate,args.device) if args.stage=='fit' else
+                fit_legal(args.output,args.device) if args.stage=='legal-fit' else noise(args.output,args.device))
         print('REFINEMENT_COMPLETE',args.stage,result['status'],flush=True)
     except BaseException:
         import traceback
